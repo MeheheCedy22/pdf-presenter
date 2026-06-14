@@ -17,26 +17,44 @@ html, body {
   font: 16px/1.4 system-ui, Segoe UI, sans-serif;
 }
 header {
-  height: 54px;
+  height: 60px;
   display: flex;
   align-items: center;
-  gap: 16px;
+  gap: 8px;
   padding: 0 16px;
   background: #1b1b1b;
   border-bottom: 1px solid #333;
   white-space: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
 }
 button {
   background: #2b2b2b;
   color: #eee;
   border: 1px solid #555;
   border-radius: 8px;
-  padding: 7px 12px;
+  padding: 7px 10px;
   cursor: pointer;
+  font-size: 14px;
 }
 button:hover { background: #3a3a3a; }
+.btn-group {
+  display: flex;
+  gap: 4px;
+  background: #222;
+  padding: 4px;
+  border-radius: 8px;
+  border: 1px solid #444;
+  margin-left: 8px;
+}
+.btn-group button {
+  border: none;
+  background: transparent;
+  border-radius: 4px;
+}
+.btn-group button:hover { background: #444; }
 main {
-  height: calc(100vh - 55px);
+  height: calc(100vh - 61px);
   display: grid;
   grid-template-rows: minmax(0, 72%) minmax(0, 28%);
   gap: 12px;
@@ -83,7 +101,7 @@ main {
   min-width: 0;
   min-height: 0;
   overflow: hidden;
-  background: #050505;
+  background: #000;
 }
 .slidebox iframe,
 .slidebox img,
@@ -94,13 +112,12 @@ main {
   width: 100%;
   height: 100%;
   border: 0;
-  background: #050505;
+  background: transparent;
   overflow: hidden;
+  pointer-events: none; /* Stops accidental manual scrolling of the PDF inside */
 }
 .slidebox img { object-fit: contain; }
-.slidebox .active-slide {
-  display: block;
-}
+.slidebox .active-slide { display: block; }
 .no-more.active-slide {
   display: flex;
   align-items: center;
@@ -120,22 +137,29 @@ main {
 #timer {
   font-weight: 700;
   font-variant-numeric: tabular-nums;
+  margin-left: 12px;
 }
-small { color: #999; }
 </style>
 </head>
 <body>
 <header>
-<strong>Presenter Console</strong>
+<strong>Console</strong>
 <span id="counter">Slide 1 / 1</span>
 <span id="timer">00:00:00</span>
-<button onclick="prev()">Previous</button>
-<button onclick="next()">Next</button>
-<button onclick="resetTimer()">Reset timer</button>
-<button onclick="openAudience()">Open audience</button>
-<button onclick="toggleFullscreen()">Fullscreen</button>
+
+<div class="btn-group">
+  <button onclick="timerAction('start')">Start</button>
+  <button onclick="timerAction('pause')">Pause</button>
+  <button onclick="timerAction('unpause')">Resume</button>
+  <button onclick="timerAction('stop')">Stop</button>
+</div>
+
 <span class="spacer"></span>
-<small>Use arrows, Space, Home/End, F, R</small>
+<button onclick="prev()">Prev</button>
+<button onclick="next()">Next</button>
+<button onclick="resetView()">Reset View</button>
+<button onclick="openAudience()">Audience</button>
+<button onclick="toggleFullscreen()">FS</button>
 </header>
 
 <main>
@@ -164,8 +188,10 @@ const token = params.get('token') || '';
 let cfg = null;
 let index = 0;
 let slideCount = 1;
-let startedOffset = 0;
-let lastElapsedMs = 0;
+
+let timerRunning = false;
+let timerAccumulated = 0;
+let timerStartedAt = 0;
 const slideCaches = {};
 
 async function init() {
@@ -211,8 +237,13 @@ async function fetchJSON(url, options) {
 async function applyState(st) {
   index = st.index || 0;
   slideCount = st.slides || slideCount;
-  lastElapsedMs = st.elapsedMs || 0;
-  startedOffset = Date.now() - lastElapsedMs;
+  
+  timerRunning = st.timerRun || false;
+  timerAccumulated = st.elapsedMs || 0;
+  if (timerRunning) {
+    timerStartedAt = Date.now();
+  }
+  updateTimerDisplay();
 
   const currentPage = index + 1;
   const hasNext = index + 1 < slideCount;
@@ -241,12 +272,11 @@ function slideSrc(i) {
   }
 
   const page = i + 1;
-
+  // Use #page combined with view=Fit to snap exact boundaries without adjacent bleed
   return '/deck.pdf?token=' + encodeURIComponent(token) +
-    '&viewPage=' + page +
     '#page=' + page +
-    '&zoom=page-fit' +
     '&view=Fit' +
+    '&pagemode=none' +
     '&toolbar=0' +
     '&navpanes=0' +
     '&scrollbar=0';
@@ -258,13 +288,11 @@ function ensureSlide(boxID, i) {
   }
 
   const cache = slideCaches[boxID];
-
   if (cache.nodes.has(i)) {
     return cache.nodes.get(i);
   }
 
   let node;
-
   if (cfg.mode === 'images') {
     node = document.createElement('img');
     node.alt = 'slide';
@@ -287,7 +315,6 @@ function ensureSlide(boxID, i) {
 
 function hideAll(boxID) {
   const cache = slideCaches[boxID];
-
   for (const child of cache.nodes.values()) {
     child.classList.remove('active-slide');
   }
@@ -301,8 +328,16 @@ function showSlide(boxID, i) {
     noMore.classList.remove('active-slide');
   }
 
-  const node = ensureSlide(boxID, i);
+  // Complete iframe rebuild to force browsers to respect #page scaling parameters
+  if (cfg.mode !== 'images') {
+    if (cache.nodes.has(i)) {
+      const oldNode = cache.nodes.get(i);
+      if (oldNode.parentNode) oldNode.parentNode.removeChild(oldNode);
+      cache.nodes.delete(i);
+    }
+  }
 
+  const node = ensureSlide(boxID, i);
   hideAll(boxID);
 
   if (node) {
@@ -312,9 +347,7 @@ function showSlide(boxID, i) {
 
 function showNoMore(boxID) {
   const cache = slideCaches[boxID];
-
   hideAll(boxID);
-
   let node = cache.root.querySelector('.no-more');
   if (!node) {
     node = document.createElement('div');
@@ -322,13 +355,11 @@ function showNoMore(boxID) {
     node.textContent = 'No more slides';
     cache.root.appendChild(node);
   }
-
   node.classList.add('active-slide');
 }
 
 async function goTo(i) {
   i = Math.max(0, Math.min(slideCount - 1, i));
-
   await fetchJSON('/api/goto?token=' + encodeURIComponent(token), {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
@@ -339,9 +370,15 @@ async function goTo(i) {
 function next() { goTo(index + 1); }
 function prev() { goTo(index - 1); }
 
-async function resetTimer() {
-  await fetchJSON('/api/reset-timer?token=' + encodeURIComponent(token), {
-    method: 'POST'
+async function resetView() {
+  await fetchJSON('/api/reset-view?token=' + encodeURIComponent(token), { method: 'POST' });
+}
+
+async function timerAction(action) {
+  await fetchJSON('/api/timer?token=' + encodeURIComponent(token), {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({action})
   });
 }
 
@@ -356,10 +393,7 @@ function openAudience() {
     'typst_pdf_presenter_audience',
     features
   );
-
-  if (w) {
-    w.focus();
-  }
+  if (w) w.focus();
 }
 
 function toggleFullscreen() {
@@ -371,11 +405,20 @@ function toggleFullscreen() {
 }
 
 function tickTimer() {
-  const ms = Date.now() - startedOffset;
+  if (!timerRunning) return;
+  updateTimerDisplay();
+}
+
+function updateTimerDisplay() {
+  let ms = timerAccumulated;
+  if (timerRunning) {
+    ms += (Date.now() - timerStartedAt);
+  }
   document.getElementById('timer').textContent = formatTime(ms);
 }
 
 function formatTime(ms) {
+  if (ms < 0) ms = 0;
   const total = Math.floor(ms / 1000);
   const h = Math.floor(total / 3600);
   const m = Math.floor((total % 3600) / 60);
@@ -391,30 +434,21 @@ window.addEventListener('keydown', e => {
     e.preventDefault();
     next();
   }
-
   if (['ArrowLeft', 'ArrowUp', 'Backspace', 'PageUp'].includes(e.key)) {
     e.preventDefault();
     prev();
   }
-
   if (e.key === 'Home') {
     e.preventDefault();
     goTo(0);
   }
-
   if (e.key === 'End') {
     e.preventDefault();
     goTo(slideCount - 1);
   }
-
   if (e.key.toLowerCase() === 'f') {
     e.preventDefault();
     toggleFullscreen();
-  }
-
-  if (e.key.toLowerCase() === 'r') {
-    e.preventDefault();
-    resetTimer();
   }
 });
 

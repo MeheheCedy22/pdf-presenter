@@ -2,7 +2,7 @@ package main
 
 import (
 	"crypto/rand"
-	_ "embed" // Blank import to register compiler directive
+	_ "embed"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -57,14 +57,20 @@ type UIOptions struct {
 	PresenterHeight    int     `json:"presenterHeight"`
 }
 
+type TimerState struct {
+	Running     bool
+	StartedAt   time.Time
+	Accumulated time.Duration
+}
+
 type ServerState struct {
-	Deck      *Deck
-	Options   UIOptions
-	Token     string
-	Index     int
-	StartedAt time.Time
-	mu        sync.RWMutex
-	clients   map[chan Event]struct{}
+	Deck    *Deck
+	Options UIOptions
+	Token   string
+	Index   int
+	Timer   TimerState
+	mu      sync.RWMutex
+	clients map[chan Event]struct{}
 }
 
 type Event struct {
@@ -73,6 +79,7 @@ type Event struct {
 	Slide     int    `json:"slide"`
 	Slides    int    `json:"slides"`
 	ElapsedMS int64  `json:"elapsedMs"`
+	TimerRun  bool   `json:"timerRun"`
 }
 
 type Config struct {
@@ -95,7 +102,7 @@ func main() {
 	openAudience := flag.Bool("open-audience", true, "Open audience window automatically")
 	audienceFullscreen := flag.Bool("audience-fullscreen", true, "Try to open audience window fullscreen")
 	hideAudienceHint := flag.Bool("hide-audience-hint", true, "Hide audience keyboard hint overlay")
-	browser := flag.String("browser", "auto", "Browser launcher: auto, chromium, ungoogled-chromium, chrome, edge, brave, firefox, default")
+	browser := flag.String("browser", "auto", "Browser launcher")
 
 	audienceWidth := flag.Int("audience-width", 1280, "Audience popup width when not fullscreen")
 	audienceHeight := flag.Int("audience-height", 720, "Audience popup height when not fullscreen")
@@ -140,12 +147,12 @@ func main() {
 	}
 
 	state := &ServerState{
-		Deck:      deck,
-		Options:   options,
-		Token:     token,
-		Index:     0,
-		StartedAt: time.Now(),
-		clients:   map[chan Event]struct{}{},
+		Deck:    deck,
+		Options: options,
+		Token:   token,
+		Index:   0,
+		Timer:   TimerState{Running: false, Accumulated: 0},
+		clients: map[chan Event]struct{}{},
 	}
 
 	mux := http.NewServeMux()
@@ -198,11 +205,9 @@ func LoadDeck(pdfPath, notesPath, imageDir, mode string) (*Deck, error) {
 		if err != nil {
 			return nil, err
 		}
-
 		if _, err := os.Stat(absPDF); err != nil {
 			return nil, fmt.Errorf("cannot access PDF: %w", err)
 		}
-
 		deck.PDFPath = absPDF
 		deck.PDFFileName = filepath.Base(absPDF)
 	}
@@ -212,16 +217,13 @@ func LoadDeck(pdfPath, notesPath, imageDir, mode string) (*Deck, error) {
 		if err != nil {
 			return nil, err
 		}
-
 		imgs, err := existingImages(absDir)
 		if err != nil {
 			return nil, err
 		}
-
 		if len(imgs) == 0 {
 			return nil, fmt.Errorf("no slide images found in %s", absDir)
 		}
-
 		deck.ImageDir = absDir
 		deck.ImageFiles = imgs
 	}
@@ -256,48 +258,38 @@ func LoadDeck(pdfPath, notesPath, imageDir, mode string) (*Deck, error) {
 
 func inferSlideCount(notes map[int]string, imageCount int) int {
 	maxSlide := imageCount
-
 	for n := range notes {
 		if n > maxSlide {
 			maxSlide = n
 		}
 	}
-
 	if maxSlide == 0 {
 		return 1
 	}
-
 	return maxSlide
 }
 
 func existingImages(dir string) ([]string, error) {
 	var out []string
-
 	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-
 		if d.IsDir() {
 			return nil
 		}
-
 		ext := strings.ToLower(filepath.Ext(path))
 		if ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".gif" {
 			out = append(out, path)
 		}
-
 		return nil
 	})
-
 	if err != nil {
 		return nil, err
 	}
-
 	sort.Slice(out, func(i, j int) bool {
 		return naturalLess(filepath.Base(out[i]), filepath.Base(out[j]))
 	})
-
 	return out, nil
 }
 
@@ -306,23 +298,18 @@ func loadNotes(path string) (map[int]string, error) {
 	if err != nil {
 		return nil, err
 	}
-
 	var raw map[string]string
 	if err := json.Unmarshal(b, &raw); err != nil {
-		return nil, fmt.Errorf("notes file must be JSON object mapping slide numbers to strings: %w", err)
+		return nil, fmt.Errorf("notes file must be JSON object: %w", err)
 	}
-
 	out := map[int]string{}
-
 	for k, v := range raw {
 		n, err := strconv.Atoi(k)
 		if err != nil || n <= 0 {
 			return nil, fmt.Errorf("invalid slide number in notes: %q", k)
 		}
-
 		out[n] = v
 	}
-
 	return out, nil
 }
 
@@ -330,7 +317,6 @@ func registerRoutes(mux *http.ServeMux, state *ServerState) {
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/presenter?token="+state.Token, http.StatusFound)
 	})
-
 	mux.HandleFunc("/presenter", requireToken(state, presenterHandler(state)))
 	mux.HandleFunc("/audience", requireToken(state, audienceHandler(state)))
 	mux.HandleFunc("/config", requireToken(state, configHandler(state)))
@@ -338,7 +324,8 @@ func registerRoutes(mux *http.ServeMux, state *ServerState) {
 	mux.HandleFunc("/state", requireToken(state, stateHandler(state)))
 	mux.HandleFunc("/events", requireToken(state, eventsHandler(state)))
 	mux.HandleFunc("/api/goto", requireToken(state, gotoHandler(state)))
-	mux.HandleFunc("/api/reset-timer", requireToken(state, resetTimerHandler(state)))
+	mux.HandleFunc("/api/timer", requireToken(state, timerHandler(state)))
+	mux.HandleFunc("/api/reset-view", requireToken(state, resetViewHandler(state)))
 	mux.HandleFunc("/deck.pdf", requireToken(state, pdfHandler(state)))
 	mux.HandleFunc("/slide/", requireToken(state, slideImageHandler(state)))
 }
@@ -349,7 +336,6 @@ func requireToken(state *ServerState, next http.HandlerFunc) http.HandlerFunc {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
-
 		next(w, r)
 	}
 }
@@ -378,7 +364,6 @@ func configHandler(state *ServerState) http.HandlerFunc {
 			Options:     state.Options,
 		}
 		state.mu.RUnlock()
-
 		writeJSON(w, cfg)
 	}
 }
@@ -397,15 +382,12 @@ func notesHandler(state *ServerState) http.HandlerFunc {
 			http.Error(w, "invalid slide", http.StatusBadRequest)
 			return
 		}
-
 		state.mu.RLock()
 		note := state.Deck.Notes[n]
 		state.mu.RUnlock()
-
 		if strings.TrimSpace(note) == "" {
 			note = "No notes for this slide."
 		}
-
 		writeJSON(w, map[string]string{"note": note})
 	}
 }
@@ -415,25 +397,53 @@ func gotoHandler(state *ServerState) http.HandlerFunc {
 		var body struct {
 			Index int `json:"index"`
 		}
-
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			http.Error(w, "invalid JSON", http.StatusBadRequest)
 			return
 		}
-
 		state.GoTo(body.Index)
 		writeJSON(w, state.event("state"))
 	}
 }
 
-func resetTimerHandler(state *ServerState) http.HandlerFunc {
+func resetViewHandler(state *ServerState) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		state.GoTo(0)
+		writeJSON(w, map[string]string{"status": "ok"})
+	}
+}
+
+func timerHandler(state *ServerState) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Action string `json:"action"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, "invalid JSON", http.StatusBadRequest)
+			return
+		}
+
 		state.mu.Lock()
-		state.StartedAt = time.Now()
+		now := time.Now()
+		switch body.Action {
+		case "start", "unpause":
+			if !state.Timer.Running {
+				state.Timer.Running = true
+				state.Timer.StartedAt = now
+			}
+		case "pause":
+			if state.Timer.Running {
+				state.Timer.Running = false
+				state.Timer.Accumulated += now.Sub(state.Timer.StartedAt)
+			}
+		case "stop":
+			state.Timer.Running = false
+			state.Timer.Accumulated = 0
+		}
 		state.mu.Unlock()
 
 		state.Broadcast("timer")
-		writeJSON(w, state.event("timer"))
+		writeJSON(w, map[string]string{"status": "ok"})
 	}
 }
 
@@ -474,7 +484,6 @@ func pdfHandler(state *ServerState) http.HandlerFunc {
 			http.NotFound(w, r)
 			return
 		}
-
 		w.Header().Set("Content-Type", "application/pdf")
 		http.ServeFile(w, r, state.Deck.PDFPath)
 	}
@@ -484,41 +493,32 @@ func slideImageHandler(state *ServerState) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		s := strings.TrimPrefix(r.URL.Path, "/slide/")
 		n, err := strconv.Atoi(s)
-
 		if err != nil || n < 0 || n >= len(state.Deck.ImageFiles) {
 			http.NotFound(w, r)
 			return
 		}
-
 		path := state.Deck.ImageFiles[n]
 		ext := strings.ToLower(filepath.Ext(path))
-
 		if ct := mime.TypeByExtension(ext); ct != "" {
 			w.Header().Set("Content-Type", ct)
 		}
-
 		http.ServeFile(w, r, path)
 	}
 }
 
 func (s *ServerState) GoTo(index int) {
 	s.mu.Lock()
-
 	if index < 0 {
 		index = 0
 	}
-
 	if index >= s.Deck.SlideCount {
 		index = s.Deck.SlideCount - 1
 	}
-
 	if index < 0 {
 		index = 0
 	}
-
 	s.Index = index
 	s.mu.Unlock()
-
 	s.Broadcast("state")
 }
 
@@ -526,36 +526,40 @@ func (s *ServerState) event(t string) Event {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
+	var elapsed time.Duration
+	if s.Timer.Running {
+		elapsed = s.Timer.Accumulated + time.Since(s.Timer.StartedAt)
+	} else {
+		elapsed = s.Timer.Accumulated
+	}
+
 	return Event{
 		Type:      t,
 		Index:     s.Index,
 		Slide:     s.Index + 1,
 		Slides:    s.Deck.SlideCount,
-		ElapsedMS: time.Since(s.StartedAt).Milliseconds(),
+		ElapsedMS: elapsed.Milliseconds(),
+		TimerRun:  s.Timer.Running,
 	}
 }
 
 func (s *ServerState) addClient(ch chan Event) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
 	s.clients[ch] = struct{}{}
 }
 
 func (s *ServerState) removeClient(ch chan Event) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
 	delete(s.clients, ch)
 	close(ch)
 }
 
 func (s *ServerState) Broadcast(t string) {
 	ev := s.event(t)
-
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-
 	for ch := range s.clients {
 		select {
 		case ch <- ev:
@@ -566,7 +570,6 @@ func (s *ServerState) Broadcast(t string) {
 
 func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
-
 	if err := json.NewEncoder(w).Encode(v); err != nil {
 		log.Println("write json:", err)
 	}
@@ -574,14 +577,12 @@ func writeJSON(w http.ResponseWriter, v any) {
 
 func writeSSE(w http.ResponseWriter, ev Event) {
 	b, _ := json.Marshal(ev)
-
 	fmt.Fprintf(w, "event: %s\n", ev.Type)
 	fmt.Fprintf(w, "data: %s\n\n", b)
 }
 
 func renderHTML(w http.ResponseWriter, source string) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-
 	t := template.Must(template.New("page").Parse(source))
 	if err := t.Execute(w, nil); err != nil {
 		log.Println("render:", err)
@@ -590,11 +591,9 @@ func renderHTML(w http.ResponseWriter, source string) {
 
 func randomToken(n int) (string, error) {
 	b := make([]byte, n)
-
 	if _, err := rand.Read(b); err != nil {
 		return "", err
 	}
-
 	return hex.EncodeToString(b), nil
 }
 
@@ -602,28 +601,22 @@ func openBrowserWindow(url, browser string, fullscreen bool, width, height int) 
 	if runtime.GOOS != "windows" {
 		return openDefaultBrowser(url)
 	}
-
 	browser = strings.ToLower(strings.TrimSpace(browser))
 	if browser == "" {
 		browser = "auto"
 	}
-
 	if browser == "default" {
 		return openDefaultBrowser(url)
 	}
-
 	candidates := browserCandidates(browser)
-
 	for _, c := range candidates {
 		path, ok := findExecutable(c)
 		if !ok {
 			continue
 		}
-
 		args := browserArgs(c, url, fullscreen, width, height)
 		return exec.Command(path, args...).Start()
 	}
-
 	return openDefaultBrowser(url)
 }
 
@@ -690,29 +683,24 @@ func findExecutable(name string) (string, bool) {
 			filepath.Join(os.Getenv("ProgramFiles(x86)"), "Mozilla Firefox", "firefox.exe"),
 		},
 	}
-
 	list := names[name]
 	if len(list) == 0 {
 		list = []string{name}
 	}
-
 	for _, candidate := range list {
 		if candidate == "" {
 			continue
 		}
-
 		if strings.Contains(candidate, string(os.PathSeparator)) {
 			if _, err := os.Stat(candidate); err == nil {
 				return candidate, true
 			}
 			continue
 		}
-
 		if path, err := exec.LookPath(candidate); err == nil {
 			return path, true
 		}
 	}
-
 	return "", false
 }
 
@@ -725,22 +713,16 @@ func browserArgs(browser, url string, fullscreen bool, width, height int) []stri
 			"--disable-features=Translate",
 			fmt.Sprintf("--window-size=%d,%d", width, height),
 		}
-
 		if fullscreen {
 			args = append(args, "--start-fullscreen")
 		}
-
 		return args
-
 	case "firefox":
 		args := []string{"-new-window", url}
-
 		if width > 0 && height > 0 {
 			args = append(args, fmt.Sprintf("-width=%d", width), fmt.Sprintf("-height=%d", height))
 		}
-
 		return args
-
 	default:
 		return []string{url}
 	}
@@ -760,18 +742,15 @@ func openDefaultBrowser(url string) error {
 func naturalLess(a, b string) bool {
 	ai := extractLastNumber(a)
 	bi := extractLastNumber(b)
-
 	if ai != bi {
 		return ai < bi
 	}
-
 	return a < b
 }
 
 func extractLastNumber(s string) int {
 	last := -1
 	cur := ""
-
 	for _, r := range s {
 		if r >= '0' && r <= '9' {
 			cur += string(r)
@@ -781,11 +760,9 @@ func extractLastNumber(s string) int {
 			cur = ""
 		}
 	}
-
 	if cur != "" {
 		v, _ := strconv.Atoi(cur)
 		last = v
 	}
-
 	return last
 }
