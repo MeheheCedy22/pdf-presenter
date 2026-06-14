@@ -2,7 +2,7 @@
 
 Init the module:
 ```bash
-go mod init typst-pdf-presenter
+go mod init pdf-presenter
 ```
 Clean dependencies:
 ```bash
@@ -16,7 +16,7 @@ Clone repo:
 ```
 Build:
 ```bash
-go build -o typst-pdf-presenter.exe .
+go build -o pdf-presenter.exe .
 ```
 Try running without build:
 ```bash

@@ -1,3 +1,3 @@
-module typst-pdf-presenter
+module pdf-presenter
 
 go 1.26.2
