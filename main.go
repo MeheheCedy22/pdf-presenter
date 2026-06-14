@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	_ "embed"
 	"encoding/hex"
@@ -16,12 +17,14 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -117,17 +120,17 @@ func main() {
 	flag.Parse()
 
 	if *pdfPath == "" && *imageDir == "" {
-		log.Fatal("missing -pdf deck.pdf or -images directory")
+		log.Fatal("Error: You must provide a valid source using -pdf <file> or -images <dir>")
 	}
 
 	deck, err := LoadDeck(*pdfPath, *notesPath, *imageDir, *mode)
 	if err != nil {
-		log.Fatal(err)
+		log.Fatalf("Initialization Error: %v", err)
 	}
 
 	token, err := randomToken(16)
 	if err != nil {
-		log.Fatal(err)
+		log.Fatalf("Security Error: Failed to generate session token: %v", err)
 	}
 
 	options := UIOptions{
@@ -158,19 +161,35 @@ func main() {
 	mux := http.NewServeMux()
 	registerRoutes(mux, state)
 
-	listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", *port))
-	if err != nil {
-		log.Fatal(err)
+	// Fallback port binding logic
+	var listener net.Listener
+	var bindErr error
+	targetPort := *port
+
+	for i := 0; i < 10; i++ {
+		listener, bindErr = net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", targetPort))
+		if bindErr == nil {
+			break
+		}
+		log.Printf("Port %d occupied, trying %d...", targetPort, targetPort+1)
+		targetPort++
+	}
+
+	if bindErr != nil {
+		log.Fatalf("Network Error: Could not bind to any local port: %v", bindErr)
 	}
 
 	baseURL := "http://" + listener.Addr().String()
 	presenterURL := fmt.Sprintf("%s/presenter?token=%s", baseURL, token)
 	audienceURL := fmt.Sprintf("%s/audience?token=%s", baseURL, token)
 
-	fmt.Println("Typst PDF Presenter running")
-	fmt.Println("Presenter:", presenterURL)
-	fmt.Println("Audience: ", audienceURL)
-	fmt.Println("Press Ctrl+C to stop.")
+	fmt.Println("======================================")
+	fmt.Println(" Typst PDF Presenter")
+	fmt.Println("======================================")
+	fmt.Println(" Presenter Console:", presenterURL)
+	fmt.Println(" Audience Window:  ", audienceURL)
+	fmt.Println("--------------------------------------")
+	fmt.Println("Press Ctrl+C to shut down cleanly.")
 
 	if options.OpenPresenter {
 		_ = openBrowserWindow(presenterURL, options.Browser, false, options.PresenterWidth, options.PresenterHeight)
@@ -181,8 +200,34 @@ func main() {
 		_ = openBrowserWindow(audienceURL, options.Browser, options.AudienceFullscreen, options.AudienceWidth, options.AudienceHeight)
 	}
 
-	server := &http.Server{Handler: mux}
-	log.Fatal(server.Serve(listener))
+	// Create HTTP Server with hardened timeouts
+	server := &http.Server{
+		Handler:      mux,
+		ReadTimeout:  5 * time.Second,
+		WriteTimeout: 10 * time.Second,
+		IdleTimeout:  120 * time.Second,
+	}
+
+	// Run server in a goroutine
+	go func() {
+		if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
+			log.Fatalf("Fatal HTTP Server Error: %v", err)
+		}
+	}()
+
+	// Graceful shutdown listener
+	quit := make(chan os.Signal, 1)
+	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
+	<-quit
+
+	fmt.Println("\nShutting down presenter server gracefully...")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if err := server.Shutdown(ctx); err != nil {
+		log.Fatalf("Server forced to shutdown: %v", err)
+	}
+	fmt.Println("Shutdown complete.")
 }
 
 func LoadDeck(pdfPath, notesPath, imageDir, mode string) (*Deck, error) {
@@ -192,7 +237,7 @@ func LoadDeck(pdfPath, notesPath, imageDir, mode string) (*Deck, error) {
 	}
 
 	if mode != "pdf" && mode != "images" {
-		return nil, fmt.Errorf("invalid -mode %q; use pdf or images", mode)
+		return nil, fmt.Errorf("invalid display mode '%s'. Use 'pdf' or 'images'", mode)
 	}
 
 	deck := &Deck{
@@ -203,10 +248,10 @@ func LoadDeck(pdfPath, notesPath, imageDir, mode string) (*Deck, error) {
 	if pdfPath != "" {
 		absPDF, err := filepath.Abs(pdfPath)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("failed to resolve PDF path: %w", err)
 		}
 		if _, err := os.Stat(absPDF); err != nil {
-			return nil, fmt.Errorf("cannot access PDF: %w", err)
+			return nil, fmt.Errorf("cannot access PDF document: %w", err)
 		}
 		deck.PDFPath = absPDF
 		deck.PDFFileName = filepath.Base(absPDF)
@@ -215,23 +260,29 @@ func LoadDeck(pdfPath, notesPath, imageDir, mode string) (*Deck, error) {
 	if imageDir != "" {
 		absDir, err := filepath.Abs(imageDir)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("failed to resolve image directory: %w", err)
+		}
+		if _, err := os.Stat(absDir); err != nil {
+			return nil, fmt.Errorf("cannot access image directory: %w", err)
 		}
 		imgs, err := existingImages(absDir)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("error reading image directory: %w", err)
 		}
 		if len(imgs) == 0 {
-			return nil, fmt.Errorf("no slide images found in %s", absDir)
+			return nil, fmt.Errorf("no supported slide images found in %s", absDir)
 		}
 		deck.ImageDir = absDir
 		deck.ImageFiles = imgs
 	}
 
 	if notesPath != "" {
+		if _, err := os.Stat(notesPath); err != nil {
+			return nil, fmt.Errorf("cannot access notes file: %w", err)
+		}
 		notes, err := loadNotes(notesPath)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("failed to parse notes file: %w", err)
 		}
 		deck.Notes = notes
 	}
@@ -239,12 +290,12 @@ func LoadDeck(pdfPath, notesPath, imageDir, mode string) (*Deck, error) {
 	switch mode {
 	case "images":
 		if len(deck.ImageFiles) == 0 {
-			return nil, errors.New("-mode images requires -images directory")
+			return nil, errors.New("-mode images requires a valid -images directory")
 		}
 		deck.SlideCount = len(deck.ImageFiles)
 	case "pdf":
 		if deck.PDFPath == "" {
-			return nil, errors.New("-mode pdf requires -pdf file")
+			return nil, errors.New("-mode pdf requires a valid -pdf file")
 		}
 		deck.SlideCount = inferSlideCount(deck.Notes, len(deck.ImageFiles))
 	}
@@ -300,13 +351,13 @@ func loadNotes(path string) (map[int]string, error) {
 	}
 	var raw map[string]string
 	if err := json.Unmarshal(b, &raw); err != nil {
-		return nil, fmt.Errorf("notes file must be JSON object: %w", err)
+		return nil, errors.New("notes file must be a standard JSON object mapping string-keys to string-values")
 	}
 	out := map[int]string{}
 	for k, v := range raw {
 		n, err := strconv.Atoi(k)
 		if err != nil || n <= 0 {
-			return nil, fmt.Errorf("invalid slide number in notes: %q", k)
+			return nil, fmt.Errorf("invalid slide index key '%s': must be a positive integer", k)
 		}
 		out[n] = v
 	}
@@ -333,7 +384,7 @@ func registerRoutes(mux *http.ServeMux, state *ServerState) {
 func requireToken(state *ServerState, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("token") != state.Token {
-			http.Error(w, "forbidden", http.StatusForbidden)
+			http.Error(w, "Forbidden: Invalid or missing session token", http.StatusForbidden)
 			return
 		}
 		next(w, r)
@@ -379,14 +430,14 @@ func notesHandler(state *ServerState) http.HandlerFunc {
 		s := strings.TrimPrefix(r.URL.Path, "/notes/")
 		n, err := strconv.Atoi(s)
 		if err != nil || n <= 0 {
-			http.Error(w, "invalid slide", http.StatusBadRequest)
+			http.Error(w, "Bad Request: Invalid slide index", http.StatusBadRequest)
 			return
 		}
 		state.mu.RLock()
 		note := state.Deck.Notes[n]
 		state.mu.RUnlock()
 		if strings.TrimSpace(note) == "" {
-			note = "No notes for this slide."
+			note = "No notes available for this slide."
 		}
 		writeJSON(w, map[string]string{"note": note})
 	}
@@ -394,11 +445,15 @@ func notesHandler(state *ServerState) http.HandlerFunc {
 
 func gotoHandler(state *ServerState) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		var body struct {
 			Index int `json:"index"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			http.Error(w, "invalid JSON", http.StatusBadRequest)
+			http.Error(w, "Bad Request: Invalid JSON payload", http.StatusBadRequest)
 			return
 		}
 		state.GoTo(body.Index)
@@ -408,6 +463,10 @@ func gotoHandler(state *ServerState) http.HandlerFunc {
 
 func resetViewHandler(state *ServerState) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		state.GoTo(0)
 		writeJSON(w, map[string]string{"status": "ok"})
 	}
@@ -415,11 +474,15 @@ func resetViewHandler(state *ServerState) http.HandlerFunc {
 
 func timerHandler(state *ServerState) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		var body struct {
 			Action string `json:"action"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			http.Error(w, "invalid JSON", http.StatusBadRequest)
+			http.Error(w, "Bad Request: Invalid JSON payload", http.StatusBadRequest)
 			return
 		}
 
@@ -455,7 +518,7 @@ func eventsHandler(state *ServerState) http.HandlerFunc {
 
 		flusher, ok := w.(http.Flusher)
 		if !ok {
-			http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+			http.Error(w, "Internal Server Error: Streaming unsupported", http.StatusInternalServerError)
 			return
 		}
 
@@ -480,12 +543,16 @@ func eventsHandler(state *ServerState) http.HandlerFunc {
 
 func pdfHandler(state *ServerState) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if state.Deck.PDFPath == "" {
+		state.mu.RLock()
+		pdfPath := state.Deck.PDFPath
+		state.mu.RUnlock()
+
+		if pdfPath == "" {
 			http.NotFound(w, r)
 			return
 		}
 		w.Header().Set("Content-Type", "application/pdf")
-		http.ServeFile(w, r, state.Deck.PDFPath)
+		http.ServeFile(w, r, pdfPath)
 	}
 }
 
@@ -493,11 +560,20 @@ func slideImageHandler(state *ServerState) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		s := strings.TrimPrefix(r.URL.Path, "/slide/")
 		n, err := strconv.Atoi(s)
-		if err != nil || n < 0 || n >= len(state.Deck.ImageFiles) {
+
+		state.mu.RLock()
+		imagesLen := len(state.Deck.ImageFiles)
+		state.mu.RUnlock()
+
+		if err != nil || n < 0 || n >= imagesLen {
 			http.NotFound(w, r)
 			return
 		}
+
+		state.mu.RLock()
 		path := state.Deck.ImageFiles[n]
+		state.mu.RUnlock()
+
 		ext := strings.ToLower(filepath.Ext(path))
 		if ct := mime.TypeByExtension(ext); ct != "" {
 			w.Header().Set("Content-Type", ct)
@@ -513,9 +589,6 @@ func (s *ServerState) GoTo(index int) {
 	}
 	if index >= s.Deck.SlideCount {
 		index = s.Deck.SlideCount - 1
-	}
-	if index < 0 {
-		index = 0
 	}
 	s.Index = index
 	s.mu.Unlock()
@@ -571,7 +644,7 @@ func (s *ServerState) Broadcast(t string) {
 func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(v); err != nil {
-		log.Println("write json:", err)
+		log.Printf("Error writing JSON response: %v", err)
 	}
 }
 
@@ -583,9 +656,14 @@ func writeSSE(w http.ResponseWriter, ev Event) {
 
 func renderHTML(w http.ResponseWriter, source string) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	t := template.Must(template.New("page").Parse(source))
+	t, err := template.New("page").Parse(source)
+	if err != nil {
+		http.Error(w, "Internal Server Error: Template parse failure", http.StatusInternalServerError)
+		log.Printf("Template parse error: %v", err)
+		return
+	}
 	if err := t.Execute(w, nil); err != nil {
-		log.Println("render:", err)
+		log.Printf("Template execution error: %v", err)
 	}
 }
 

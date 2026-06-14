@@ -8,14 +8,22 @@
 * { box-sizing: border-box; }
 html, body {
   margin: 0;
-  width: 100%;
-  height: 100%;
+  padding: 0;
+  width: 100vw;
+  height: 100vh;
   overflow: hidden !important;
   background: #000;
+  /* Global hidden scrollbars */
   scrollbar-width: none;
+  -ms-overflow-style: none;
 }
 body::-webkit-scrollbar,
-html::-webkit-scrollbar { display: none; }
+html::-webkit-scrollbar { 
+  display: none; 
+  width: 0; 
+  height: 0; 
+}
+
 #stage {
   position: fixed;
   inset: 0;
@@ -24,7 +32,24 @@ html::-webkit-scrollbar { display: none; }
   overflow: hidden !important;
   background: #000;
 }
-#stage iframe,
+
+/* Hack: We scale the iframe slightly wider than the physical screen bounds. 
+  This physically pushes the browser's native PDF scrollbar outside the visible 
+  bounds of the monitor entirely, ensuring absolute borderless viewing.
+*/
+#stage iframe {
+  position: absolute;
+  top: -1vh;
+  left: -1vw;
+  width: 102vw;
+  height: 102vh;
+  display: none;
+  border: none;
+  background: transparent;
+  overflow: hidden !important;
+  pointer-events: none;
+}
+
 #stage img {
   position: absolute;
   inset: 0;
@@ -33,13 +58,14 @@ html::-webkit-scrollbar { display: none; }
   height: 100vh;
   max-width: 100vw;
   max-height: 100vh;
-  border: 0;
+  border: none;
   background: transparent;
-  overflow: hidden !important;
-  pointer-events: none; /* Stops accidental manual scrolling of the PDF inside */
+  pointer-events: none;
+  object-fit: contain;
 }
-#stage img { object-fit: contain; }
+
 #stage .active-slide { display: block; }
+
 .hint {
   position: fixed;
   right: 12px;
@@ -49,6 +75,7 @@ html::-webkit-scrollbar { display: none; }
   background: rgba(0, 0, 0, .5);
   padding: 6px 8px;
   border-radius: 6px;
+  z-index: 1000;
 }
 </style>
 </head>
@@ -107,7 +134,7 @@ function slideSrc(i) {
     return '/slide/' + i + '?token=' + encodeURIComponent(token);
   }
   const page = i + 1;
-  // Use #page combined with view=Fit to snap exact boundaries without adjacent bleed
+  // Combine #page bounding with scrollbar hiding parameters
   return '/deck.pdf?token=' + encodeURIComponent(token) +
     '#page=' + page +
     '&view=Fit' +
@@ -147,7 +174,6 @@ function ensureSlide(i) {
 }
 
 function showSlide(i) {
-  // Complete iframe rebuild to force browsers to respect #page scaling parameters
   if (cfg.mode !== 'images') {
     if (slideCache.has(i)) {
       const oldNode = slideCache.get(i);

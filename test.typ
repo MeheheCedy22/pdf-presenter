@@ -1,5 +1,7 @@
+// A 16:10 aspect ratio is exactly 25.6cm by 16.0cm
 #set page(
-  paper: "presentation-16-9",
+  width: 25.6cm,
+  height: 16.0cm,
   margin: (x: 2cm, y: 1.5cm),
   fill: rgb("#111215")
 )
@@ -10,7 +12,6 @@
   fill: rgb("#eeeeee")
 )
 
-// Helper function to draw slides easily
 #let slide(title, body) = {
   block(width: 100%, height: 100%)[
     #v(0.5cm)
