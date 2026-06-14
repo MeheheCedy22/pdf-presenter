@@ -1,460 +1,509 @@
 <!doctype html>
 <html lang="en">
+
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Typst PDF Presenter</title>
-<style>
-:root { color-scheme: dark; }
-* { box-sizing: border-box; }
-html, body {
-  margin: 0;
-  width: 100%;
-  height: 100%;
-  overflow: hidden;
-  background: #111;
-  color: #eee;
-  font: 16px/1.4 system-ui, Segoe UI, sans-serif;
-}
-header {
-  height: 60px;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 0 16px;
-  background: #1b1b1b;
-  border-bottom: 1px solid #333;
-  white-space: nowrap;
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-button {
-  background: #2b2b2b;
-  color: #eee;
-  border: 1px solid #555;
-  border-radius: 8px;
-  padding: 7px 10px;
-  cursor: pointer;
-  font-size: 14px;
-}
-button:hover { background: #3a3a3a; }
-.btn-group {
-  display: flex;
-  gap: 4px;
-  background: #222;
-  padding: 4px;
-  border-radius: 8px;
-  border: 1px solid #444;
-  margin-left: 8px;
-}
-.btn-group button {
-  border: none;
-  background: transparent;
-  border-radius: 4px;
-}
-.btn-group button:hover { background: #444; }
-main {
-  height: calc(100vh - 61px);
-  display: grid;
-  grid-template-rows: minmax(0, 72%) minmax(0, 28%);
-  gap: 12px;
-  padding: 12px;
-}
-.previews {
-  display: grid;
-  gap: 12px;
-  min-height: 0;
-}
-.panel {
-  min-width: 0;
-  min-height: 0;
-  background: #181818;
-  border: 1px solid #333;
-  border-radius: 12px;
-  overflow: hidden;
-  display: flex;
-  flex-direction: column;
-}
-.panel.current { border-color: #777; }
-.panel h2 {
-  flex: 0 0 auto;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: 14px;
-  font-weight: 600;
-  color: #bbb;
-  margin: 0;
-  padding: 8px 10px;
-  background: #202020;
-  border-bottom: 1px solid #333;
-}
-.panel.current h2 { color: #fff; }
-.page-label {
-  color: #aaa;
-  font-weight: 500;
-  font-variant-numeric: tabular-nums;
-}
-.slidebox {
-  position: relative;
-  flex: 1 1 auto;
-  min-width: 0;
-  min-height: 0;
-  overflow: hidden;
-  background: #000;
-}
-.slidebox iframe,
-.slidebox img,
-.no-more {
-  position: absolute;
-  inset: 0;
-  display: none;
-  width: 100%;
-  height: 100%;
-  border: 0;
-  background: transparent;
-  overflow: hidden;
-  pointer-events: none; /* Stops accidental manual scrolling of the PDF inside */
-}
-.slidebox img { object-fit: contain; }
-.slidebox .active-slide { display: block; }
-.no-more.active-slide {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: #aaa;
-  font-size: 28px;
-  font-weight: 700;
-}
-.notes-panel { min-height: 0; }
-.notes {
-  flex: 1 1 auto;
-  padding: 12px 16px;
-  overflow: auto;
-  white-space: pre-wrap;
-}
-.spacer { flex: 1; }
-#timer {
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-  margin-left: 12px;
-}
-</style>
-</head>
-<body>
-<header>
-<strong>Console</strong>
-<span id="counter">Slide 1 / 1</span>
-<span id="timer">00:00:00</span>
-
-<div class="btn-group">
-  <button onclick="timerAction('start')">Start</button>
-  <button onclick="timerAction('pause')">Pause</button>
-  <button onclick="timerAction('unpause')">Resume</button>
-  <button onclick="timerAction('stop')">Stop</button>
-</div>
-
-<span class="spacer"></span>
-<button onclick="prev()">Prev</button>
-<button onclick="next()">Next</button>
-<button onclick="resetView()">Reset View</button>
-<button onclick="openAudience()">Audience</button>
-<button onclick="toggleFullscreen()">FS</button>
-</header>
-
-<main>
-<section class="previews" id="previews">
-  <div class="panel current">
-    <h2><span>Current</span><span class="page-label" id="currentPageLabel">Page 1</span></h2>
-    <div class="slidebox" id="current"></div>
-  </div>
-
-  <div class="panel">
-    <h2><span>Next</span><span class="page-label" id="nextPageLabel">Page 2</span></h2>
-    <div class="slidebox" id="nextslide"></div>
-  </div>
-</section>
-
-<section class="panel notes-panel">
-  <h2><span>Notes</span><span class="page-label" id="notesPageLabel">Page 1</span></h2>
-  <div class="notes" id="notes">Loading…</div>
-</section>
-</main>
-
-<script>
-const params = new URLSearchParams(location.search);
-const token = params.get('token') || '';
-
-let cfg = null;
-let index = 0;
-let slideCount = 1;
-
-let timerRunning = false;
-let timerAccumulated = 0;
-let timerStartedAt = 0;
-const slideCaches = {};
-
-async function init() {
-  cfg = await fetchJSON('/config?token=' + encodeURIComponent(token));
-  slideCount = Math.max(1, cfg.slideCount || 1);
-
-  document.getElementById('previews').style.gridTemplateColumns =
-    'minmax(0, ' + cfg.options.presenterCurrentFr + 'fr) minmax(0, ' + cfg.options.presenterNextFr + 'fr)';
-
-  document.getElementById('timer').style.fontSize = cfg.options.timerFontPx + 'px';
-  document.getElementById('notes').style.fontSize = cfg.options.notesFontPx + 'px';
-
-  initSlideBox('current');
-  initSlideBox('nextslide');
-
-  const st = await fetchJSON('/state?token=' + encodeURIComponent(token));
-  applyState(st);
-
-  connectEvents();
-  setInterval(tickTimer, 250);
-}
-
-function initSlideBox(id) {
-  slideCaches[id] = {
-    root: document.getElementById(id),
-    nodes: new Map()
-  };
-}
-
-function connectEvents() {
-  const ev = new EventSource('/events?token=' + encodeURIComponent(token));
-  ev.onmessage = e => applyState(JSON.parse(e.data));
-  ev.addEventListener('state', e => applyState(JSON.parse(e.data)));
-  ev.addEventListener('timer', e => applyState(JSON.parse(e.data)));
-}
-
-async function fetchJSON(url, options) {
-  const r = await fetch(url, options);
-  if (!r.ok) throw new Error(await r.text());
-  return await r.json();
-}
-
-async function applyState(st) {
-  index = st.index || 0;
-  slideCount = st.slides || slideCount;
-  
-  timerRunning = st.timerRun || false;
-  timerAccumulated = st.elapsedMs || 0;
-  if (timerRunning) {
-    timerStartedAt = Date.now();
-  }
-  updateTimerDisplay();
-
-  const currentPage = index + 1;
-  const hasNext = index + 1 < slideCount;
-  const nextIndex = index + 1;
-
-  document.getElementById('counter').textContent = 'Slide ' + currentPage + ' / ' + slideCount;
-  document.getElementById('currentPageLabel').textContent = 'Page ' + currentPage + ' / ' + slideCount;
-  document.getElementById('nextPageLabel').textContent = hasNext ? 'Page ' + (nextIndex + 1) + ' / ' + slideCount : 'End';
-  document.getElementById('notesPageLabel').textContent = 'Page ' + currentPage;
-
-  showSlide('current', index);
-
-  if (hasNext) {
-    showSlide('nextslide', nextIndex);
-  } else {
-    showNoMore('nextslide');
-  }
-
-  const n = await fetchJSON('/notes/' + currentPage + '?token=' + encodeURIComponent(token));
-  document.getElementById('notes').textContent = n.note;
-}
-
-function slideSrc(i) {
-  if (cfg.mode === 'images') {
-    return '/slide/' + i + '?token=' + encodeURIComponent(token);
-  }
-
-  const page = i + 1;
-  // Use #page combined with view=Fit to snap exact boundaries without adjacent bleed
-  return '/deck.pdf?token=' + encodeURIComponent(token) +
-    '#page=' + page +
-    '&view=Fit' +
-    '&pagemode=none' +
-    '&toolbar=0' +
-    '&navpanes=0' +
-    '&scrollbar=0';
-}
-
-function ensureSlide(boxID, i) {
-  if (i < 0 || i >= slideCount) {
-    return null;
-  }
-
-  const cache = slideCaches[boxID];
-  if (cache.nodes.has(i)) {
-    return cache.nodes.get(i);
-  }
-
-  let node;
-  if (cfg.mode === 'images') {
-    node = document.createElement('img');
-    node.alt = 'slide';
-    node.decoding = 'async';
-    node.loading = 'eager';
-    node.src = slideSrc(i);
-  } else {
-    node = document.createElement('iframe');
-    node.setAttribute('scrolling', 'no');
-    node.setAttribute('loading', 'eager');
-    node.src = slideSrc(i);
-  }
-
-  node.dataset.slideIndex = String(i);
-  cache.root.appendChild(node);
-  cache.nodes.set(i, node);
-
-  return node;
-}
-
-function hideAll(boxID) {
-  const cache = slideCaches[boxID];
-  for (const child of cache.nodes.values()) {
-    child.classList.remove('active-slide');
-  }
-}
-
-function showSlide(boxID, i) {
-  const cache = slideCaches[boxID];
-  const noMore = cache.root.querySelector('.no-more');
-
-  if (noMore) {
-    noMore.classList.remove('active-slide');
-  }
-
-  // Complete iframe rebuild to force browsers to respect #page scaling parameters
-  if (cfg.mode !== 'images') {
-    if (cache.nodes.has(i)) {
-      const oldNode = cache.nodes.get(i);
-      if (oldNode.parentNode) oldNode.parentNode.removeChild(oldNode);
-      cache.nodes.delete(i);
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Typst PDF Presenter</title>
+  <style>
+    :root {
+      color-scheme: dark;
     }
-  }
 
-  const node = ensureSlide(boxID, i);
-  hideAll(boxID);
+    * {
+      box-sizing: border-box;
+    }
 
-  if (node) {
-    node.classList.add('active-slide');
-  }
-}
+    html,
+    body {
+      margin: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #111;
+      color: #eee;
+      font: 16px/1.4 system-ui, Segoe UI, sans-serif;
+    }
 
-function showNoMore(boxID) {
-  const cache = slideCaches[boxID];
-  hideAll(boxID);
-  let node = cache.root.querySelector('.no-more');
-  if (!node) {
-    node = document.createElement('div');
-    node.className = 'no-more';
-    node.textContent = 'No more slides';
-    cache.root.appendChild(node);
-  }
-  node.classList.add('active-slide');
-}
+    header {
+      height: 60px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 0 16px;
+      background: #1b1b1b;
+      border-bottom: 1px solid #333;
+      white-space: nowrap;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
 
-async function goTo(i) {
-  i = Math.max(0, Math.min(slideCount - 1, i));
-  await fetchJSON('/api/goto?token=' + encodeURIComponent(token), {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({index: i})
-  });
-}
+    button {
+      background: #2b2b2b;
+      color: #eee;
+      border: 1px solid #555;
+      border-radius: 8px;
+      padding: 7px 10px;
+      cursor: pointer;
+      font-size: 14px;
+    }
 
-function next() { goTo(index + 1); }
-function prev() { goTo(index - 1); }
+    button:hover {
+      background: #3a3a3a;
+    }
 
-async function resetView() {
-  await fetchJSON('/api/reset-view?token=' + encodeURIComponent(token), { method: 'POST' });
-}
+    .btn-group {
+      display: flex;
+      gap: 4px;
+      background: #222;
+      padding: 4px;
+      border-radius: 8px;
+      border: 1px solid #444;
+      margin-left: 8px;
+    }
 
-async function timerAction(action) {
-  await fetchJSON('/api/timer?token=' + encodeURIComponent(token), {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({action})
-  });
-}
+    .btn-group button {
+      border: none;
+      background: transparent;
+      border-radius: 4px;
+    }
 
-function openAudience() {
-  const features =
-    'popup=yes,width=' + cfg.options.audienceWidth +
-    ',height=' + cfg.options.audienceHeight +
-    ',menubar=no,toolbar=no,location=no,status=no,scrollbars=no,resizable=yes';
+    .btn-group button:hover {
+      background: #444;
+    }
 
-  const w = window.open(
-    '/audience?token=' + encodeURIComponent(token),
-    'typst_pdf_presenter_audience',
-    features
-  );
-  if (w) w.focus();
-}
+    main {
+      height: calc(100vh - 61px);
+      display: grid;
+      grid-template-rows: minmax(0, 72%) minmax(0, 28%);
+      gap: 12px;
+      padding: 12px;
+    }
 
-function toggleFullscreen() {
-  if (!document.fullscreenElement) {
-    document.documentElement.requestFullscreen();
-  } else {
-    document.exitFullscreen();
-  }
-}
+    .previews {
+      display: grid;
+      gap: 12px;
+      min-height: 0;
+    }
 
-function tickTimer() {
-  if (!timerRunning) return;
-  updateTimerDisplay();
-}
+    .panel {
+      min-width: 0;
+      min-height: 0;
+      background: #181818;
+      border: 1px solid #333;
+      border-radius: 12px;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
 
-function updateTimerDisplay() {
-  let ms = timerAccumulated;
-  if (timerRunning) {
-    ms += (Date.now() - timerStartedAt);
-  }
-  document.getElementById('timer').textContent = formatTime(ms);
-}
+    .panel.current {
+      border-color: #777;
+    }
 
-function formatTime(ms) {
-  if (ms < 0) ms = 0;
-  const total = Math.floor(ms / 1000);
-  const h = Math.floor(total / 3600);
-  const m = Math.floor((total % 3600) / 60);
-  const s = total % 60;
+    .panel h2 {
+      flex: 0 0 auto;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 14px;
+      font-weight: 600;
+      color: #bbb;
+      margin: 0;
+      padding: 8px 10px;
+      background: #202020;
+      border-bottom: 1px solid #333;
+    }
 
-  return String(h).padStart(2, '0') + ':' +
-         String(m).padStart(2, '0') + ':' +
-         String(s).padStart(2, '0');
-}
+    .panel.current h2 {
+      color: #fff;
+    }
 
-window.addEventListener('keydown', e => {
-  if (['ArrowRight', 'ArrowDown', ' ', 'PageDown'].includes(e.key)) {
-    e.preventDefault();
-    next();
-  }
-  if (['ArrowLeft', 'ArrowUp', 'Backspace', 'PageUp'].includes(e.key)) {
-    e.preventDefault();
-    prev();
-  }
-  if (e.key === 'Home') {
-    e.preventDefault();
-    goTo(0);
-  }
-  if (e.key === 'End') {
-    e.preventDefault();
-    goTo(slideCount - 1);
-  }
-  if (e.key.toLowerCase() === 'f') {
-    e.preventDefault();
-    toggleFullscreen();
-  }
-});
+    .page-label {
+      color: #aaa;
+      font-weight: 500;
+      font-variant-numeric: tabular-nums;
+    }
 
-init().catch(err => {
-  document.body.textContent = err.stack || err.message;
-});
-</script>
+    .slidebox {
+      position: relative;
+      flex: 1 1 auto;
+      min-width: 0;
+      min-height: 0;
+      overflow: hidden;
+      background: #000;
+    }
+
+    .slidebox iframe,
+    .slidebox img,
+    .no-more {
+      position: absolute;
+      inset: 0;
+      display: none;
+      width: 100%;
+      height: 100%;
+      border: 0;
+      background: transparent;
+      overflow: hidden;
+      pointer-events: none;
+      /* Stops accidental manual scrolling of the PDF inside */
+    }
+
+    .slidebox img {
+      object-fit: contain;
+    }
+
+    .slidebox .active-slide {
+      display: block;
+    }
+
+    .no-more.active-slide {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: #aaa;
+      font-size: 28px;
+      font-weight: 700;
+    }
+
+    .notes-panel {
+      min-height: 0;
+    }
+
+    .notes {
+      flex: 1 1 auto;
+      padding: 12px 16px;
+      overflow: auto;
+      white-space: pre-wrap;
+    }
+
+    .spacer {
+      flex: 1;
+    }
+
+    #timer {
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      margin-left: 12px;
+    }
+  </style>
+</head>
+
+<body>
+  <header>
+    <strong>Console</strong>
+    <span id="counter">Slide 1 / 1</span>
+    <span id="timer">00:00:00</span>
+
+    <div class="btn-group">
+      <button onclick="timerAction('start')">Start</button>
+      <button onclick="timerAction('pause')">Pause</button>
+      <button onclick="timerAction('unpause')">Resume</button>
+      <button onclick="timerAction('stop')">Stop</button>
+    </div>
+
+    <span class="spacer"></span>
+    <button onclick="prev()">Prev</button>
+    <button onclick="next()">Next</button>
+    <button onclick="resetView()">Reset View</button>
+    <button onclick="openAudience()">Audience</button>
+    <button onclick="toggleFullscreen()">FS</button>
+  </header>
+
+  <main>
+    <section class="previews" id="previews">
+      <div class="panel current">
+        <h2><span>Current</span><span class="page-label" id="currentPageLabel">Page 1</span></h2>
+        <div class="slidebox" id="current"></div>
+      </div>
+
+      <div class="panel">
+        <h2><span>Next</span><span class="page-label" id="nextPageLabel">Page 2</span></h2>
+        <div class="slidebox" id="nextslide"></div>
+      </div>
+    </section>
+
+    <section class="panel notes-panel">
+      <h2><span>Notes</span><span class="page-label" id="notesPageLabel">Page 1</span></h2>
+      <div class="notes" id="notes">Loading…</div>
+    </section>
+  </main>
+
+  <script>
+    const params = new URLSearchParams(location.search);
+    const token = params.get('token') || '';
+
+    let cfg = null;
+    let index = 0;
+    let slideCount = 1;
+
+    let timerRunning = false;
+    let timerAccumulated = 0;
+    let timerStartedAt = 0;
+    const slideCaches = {};
+
+    async function init() {
+      cfg = await fetchJSON('/config?token=' + encodeURIComponent(token));
+      slideCount = Math.max(1, cfg.slideCount || 1);
+
+      document.getElementById('previews').style.gridTemplateColumns =
+        'minmax(0, ' + cfg.options.presenterCurrentFr + 'fr) minmax(0, ' + cfg.options.presenterNextFr + 'fr)';
+
+      document.getElementById('timer').style.fontSize = cfg.options.timerFontPx + 'px';
+      document.getElementById('notes').style.fontSize = cfg.options.notesFontPx + 'px';
+
+      initSlideBox('current');
+      initSlideBox('nextslide');
+
+      const st = await fetchJSON('/state?token=' + encodeURIComponent(token));
+      applyState(st);
+
+      connectEvents();
+      setInterval(tickTimer, 250);
+    }
+
+    function initSlideBox(id) {
+      slideCaches[id] = {
+        root: document.getElementById(id),
+        nodes: new Map()
+      };
+    }
+
+    function connectEvents() {
+      const ev = new EventSource('/events?token=' + encodeURIComponent(token));
+      ev.onmessage = e => applyState(JSON.parse(e.data));
+      ev.addEventListener('state', e => applyState(JSON.parse(e.data)));
+      ev.addEventListener('timer', e => applyState(JSON.parse(e.data)));
+    }
+
+    async function fetchJSON(url, options) {
+      const r = await fetch(url, options);
+      if (!r.ok) throw new Error(await r.text());
+      return await r.json();
+    }
+
+    async function applyState(st) {
+      index = st.index || 0;
+      slideCount = st.slides || slideCount;
+
+      timerRunning = st.timerRun || false;
+      timerAccumulated = st.elapsedMs || 0;
+      if (timerRunning) {
+        timerStartedAt = Date.now();
+      }
+      updateTimerDisplay();
+
+      const currentPage = index + 1;
+      const hasNext = index + 1 < slideCount;
+      const nextIndex = index + 1;
+
+      document.getElementById('counter').textContent = 'Slide ' + currentPage + ' / ' + slideCount;
+      document.getElementById('currentPageLabel').textContent = 'Page ' + currentPage + ' / ' + slideCount;
+      document.getElementById('nextPageLabel').textContent = hasNext ? 'Page ' + (nextIndex + 1) + ' / ' + slideCount : 'End';
+      document.getElementById('notesPageLabel').textContent = 'Page ' + currentPage;
+
+      showSlide('current', index);
+
+      if (hasNext) {
+        showSlide('nextslide', nextIndex);
+      } else {
+        showNoMore('nextslide');
+      }
+
+      const n = await fetchJSON('/notes/' + currentPage + '?token=' + encodeURIComponent(token));
+      document.getElementById('notes').textContent = n.note;
+    }
+
+    function slideSrc(i) {
+      if (cfg.mode === 'images') {
+        return '/slide/' + i + '?token=' + encodeURIComponent(token);
+      }
+
+      const page = i + 1;
+      // Use #page combined with view=Fit to snap exact boundaries without adjacent bleed
+      return '/deck.pdf?token=' + encodeURIComponent(token) +
+        '#page=' + page +
+        '&view=Fit' +
+        '&pagemode=none' +
+        '&toolbar=0' +
+        '&navpanes=0' +
+        '&scrollbar=0';
+    }
+
+    function ensureSlide(boxID, i) {
+      if (i < 0 || i >= slideCount) {
+        return null;
+      }
+
+      const cache = slideCaches[boxID];
+      if (cache.nodes.has(i)) {
+        return cache.nodes.get(i);
+      }
+
+      let node;
+      if (cfg.mode === 'images') {
+        node = document.createElement('img');
+        node.alt = 'slide';
+        node.decoding = 'async';
+        node.loading = 'eager';
+        node.src = slideSrc(i);
+      } else {
+        node = document.createElement('iframe');
+        node.setAttribute('scrolling', 'no');
+        node.setAttribute('loading', 'eager');
+        node.src = slideSrc(i);
+      }
+
+      node.dataset.slideIndex = String(i);
+      cache.root.appendChild(node);
+      cache.nodes.set(i, node);
+
+      return node;
+    }
+
+    function hideAll(boxID) {
+      const cache = slideCaches[boxID];
+      for (const child of cache.nodes.values()) {
+        child.classList.remove('active-slide');
+      }
+    }
+
+    function showSlide(boxID, i) {
+      const cache = slideCaches[boxID];
+      const noMore = cache.root.querySelector('.no-more');
+
+      if (noMore) {
+        noMore.classList.remove('active-slide');
+      }
+
+      // Complete iframe rebuild to force browsers to respect #page scaling parameters
+      if (cfg.mode !== 'images') {
+        if (cache.nodes.has(i)) {
+          const oldNode = cache.nodes.get(i);
+          if (oldNode.parentNode) oldNode.parentNode.removeChild(oldNode);
+          cache.nodes.delete(i);
+        }
+      }
+
+      const node = ensureSlide(boxID, i);
+      hideAll(boxID);
+
+      if (node) {
+        node.classList.add('active-slide');
+      }
+    }
+
+    function showNoMore(boxID) {
+      const cache = slideCaches[boxID];
+      hideAll(boxID);
+      let node = cache.root.querySelector('.no-more');
+      if (!node) {
+        node = document.createElement('div');
+        node.className = 'no-more';
+        node.textContent = 'No more slides';
+        cache.root.appendChild(node);
+      }
+      node.classList.add('active-slide');
+    }
+
+    async function goTo(i) {
+      i = Math.max(0, Math.min(slideCount - 1, i));
+      await fetchJSON('/api/goto?token=' + encodeURIComponent(token), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ index: i })
+      });
+    }
+
+    function next() { goTo(index + 1); }
+    function prev() { goTo(index - 1); }
+
+    async function resetView() {
+      await fetchJSON('/api/reset-view?token=' + encodeURIComponent(token), { method: 'POST' });
+    }
+
+    async function timerAction(action) {
+      await fetchJSON('/api/timer?token=' + encodeURIComponent(token), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action })
+      });
+    }
+
+    function openAudience() {
+      const features =
+        'popup=yes,width=' + cfg.options.audienceWidth +
+        ',height=' + cfg.options.audienceHeight +
+        ',menubar=no,toolbar=no,location=no,status=no,scrollbars=no,resizable=yes';
+
+      const w = window.open(
+        '/audience?token=' + encodeURIComponent(token),
+        'typst_pdf_presenter_audience',
+        features
+      );
+      if (w) w.focus();
+    }
+
+    function toggleFullscreen() {
+      if (!document.fullscreenElement) {
+        document.documentElement.requestFullscreen();
+      } else {
+        document.exitFullscreen();
+      }
+    }
+
+    function tickTimer() {
+      if (!timerRunning) return;
+      updateTimerDisplay();
+    }
+
+    function updateTimerDisplay() {
+      let ms = timerAccumulated;
+      if (timerRunning) {
+        ms += (Date.now() - timerStartedAt);
+      }
+      document.getElementById('timer').textContent = formatTime(ms);
+    }
+
+    function formatTime(ms) {
+      if (ms < 0) ms = 0;
+      const total = Math.floor(ms / 1000);
+      const h = Math.floor(total / 3600);
+      const m = Math.floor((total % 3600) / 60);
+      const s = total % 60;
+
+      return String(h).padStart(2, '0') + ':' +
+        String(m).padStart(2, '0') + ':' +
+        String(s).padStart(2, '0');
+    }
+
+    window.addEventListener('keydown', e => {
+      if (['ArrowRight', 'ArrowDown', ' ', 'PageDown'].includes(e.key)) {
+        e.preventDefault();
+        next();
+      }
+      if (['ArrowLeft', 'ArrowUp', 'Backspace', 'PageUp'].includes(e.key)) {
+        e.preventDefault();
+        prev();
+      }
+      if (e.key === 'Home') {
+        e.preventDefault();
+        goTo(0);
+      }
+      if (e.key === 'End') {
+        e.preventDefault();
+        goTo(slideCount - 1);
+      }
+      if (e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        toggleFullscreen();
+      }
+    });
+
+    init().catch(err => {
+      document.body.textContent = err.stack || err.message;
+    });
+  </script>
 </body>
+
 </html>

@@ -3,13 +3,13 @@
   width: 25.6cm,
   height: 16.0cm,
   margin: (x: 2cm, y: 1.5cm),
-  fill: rgb("#111215")
+  fill: rgb("#111215"),
 )
 
 #set text(
   font: "Liberation Sans",
   size: 22pt,
-  fill: rgb("#eeeeee")
+  fill: rgb("#eeeeee"),
 )
 
 #let slide(title, body) = {
@@ -53,7 +53,7 @@
   #list(
     [Deploy synthetic load topologies across test boundaries.],
     [Validate eventual consistency bounds under severe partition scenarios.],
-    [Open floor for architectural review and stakeholder questions.]
+    [Open floor for architectural review and stakeholder questions.],
   )
 ]
 
