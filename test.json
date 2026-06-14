@@ -1,0 +1,6 @@
+{
+  "1": "Introduction Slide:\n- Welcome the panel and introduce myself.\n- State the core thesis: We must scale horizontally before hitting vertical resource ceilings.\n- Remind audience that questions are held until the end.",
+  "2": "Pillars Slide:\n- High-level overview only. Do not dive deep into specific codebase files yet.\n- Emphasize that 'Stateless application nodes' allows us to use cheap spot instances.\n- Mention that write-heavy routines bypass the read replicas to prevent replication lag traps.",
+  "3": "Conclusion Slide:\n- Summarize the immediate timeline for testing.\n- Pivot directly to the Q&A segment.\n- Check the presentation timer to see if we have at least 5 minutes remaining for open floor.",
+  "4": "Lorem Ipsum Slide:\n- Display placeholder text for demonstration purposes.\n- Ensure the layout is responsive and visually appealing."
+}
