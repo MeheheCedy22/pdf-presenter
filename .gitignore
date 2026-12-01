@@ -34,3 +34,5 @@ go.work.sum
 
 *.pdf
 TODO.md
+# the compiled pdf-presenter binary
+pdf-presenter
