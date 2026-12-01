@@ -35,18 +35,19 @@ func plainPDF(n int) string {
 	return b.String()
 }
 
-// objStmPDF builds a PDF whose n page objects live inside a compressed object stream.
-func objStmPDF(n int) string {
-	var inner bytes.Buffer
+// objStmPDF builds a PDF whose n page objects (numbers 10..) live inside a compressed object stream.
+func objStmPDF(n, level int) string {
+	var hdr, body strings.Builder
 	for i := 0; i < n; i++ {
-		inner.WriteString("<</Type/Page/Parent 1 0 R>>\n")
+		fmt.Fprintf(&hdr, "%d %d ", 10+i, body.Len())
+		body.WriteString("<</Type/Page/Parent 1 0 R>>\n")
 	}
 	var z bytes.Buffer
-	zw := zlib.NewWriter(&z)
-	zw.Write(inner.Bytes())
+	zw, _ := zlib.NewWriterLevel(&z, level)
+	zw.Write([]byte(hdr.String() + body.String()))
 	zw.Close()
 	return "%PDF-1.7\n1 0 obj\n<</Type/Pages/Count 2>>\nendobj\n" +
-		"5 0 obj\n<</Type/ObjStm/N 2/First 0/Filter/FlateDecode/Length " + fmt.Sprint(z.Len()) + ">>\nstream\r\n" +
+		fmt.Sprintf("5 0 obj\n<</Type/ObjStm/N %d/First %d/Filter/FlateDecode/Length %d>>\nstream\r\n", n, hdr.Len(), z.Len()) +
 		z.String() + "\nendstream\nendobj\n"
 }
 
@@ -58,7 +59,11 @@ func TestPDFPageCount(t *testing.T) {
 		wantErr       bool
 	}{
 		{"plain.pdf", plainPDF(7), 7, false},
-		{"objstm.pdf", objStmPDF(3), 3, false},
+		{"objstm.pdf", objStmPDF(3, zlib.BestCompression), 3, false},
+		// Stored (uncompressed) deflate blocks expose the page dicts in the raw bytes; they must not count twice.
+		{"objstm-stored.pdf", objStmPDF(3, zlib.NoCompression), 3, false},
+		// Incremental update appends a new version of page object 2: still 2 pages.
+		{"incremental.pdf", plainPDF(2) + "%%EOF\n2 0 obj\n<</Type /Page /Parent 1 0 R /Rotate 90>>\nendobj\n", 2, false},
 		{"empty.pdf", "%PDF-1.4\n", 0, true},
 		{"notpdf.pdf", "hello /Type /Page", 0, true},
 	}
@@ -195,6 +200,26 @@ func TestHTTPAuthAndHost(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusMethodNotAllowed {
 		t.Errorf("GET goto: status %d", resp.StatusCode)
+	}
+}
+
+// Browsers refuse ES modules and streaming wasm compilation served with the wrong MIME type.
+func TestPDFJSAssets(t *testing.T) {
+	srv, _ := newTestServer(t, 1)
+	for path, wantType := range map[string]string{
+		"/pdfjs/pdf.min.mjs":                               "text/javascript",
+		"/pdfjs/pdf.worker.min.mjs":                        "text/javascript",
+		"/pdfjs/wasm/openjpeg.wasm":                        "application/wasm",
+		"/pdfjs/standard_fonts/LiberationSans-Regular.ttf": "",
+	} {
+		resp, err := http.Get(srv.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || !strings.HasPrefix(resp.Header.Get("Content-Type"), wantType) {
+			t.Errorf("GET %s: status %d, type %q", path, resp.StatusCode, resp.Header.Get("Content-Type"))
+		}
 	}
 }
 

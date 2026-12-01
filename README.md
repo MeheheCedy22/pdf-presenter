@@ -10,6 +10,8 @@ The application compiles into a single portable binary that hosts a local archit
 
 - Displays console for the presenter with notes, timer and preview for next slide
 - Displays a separate window for the audience with the current slide
+- Renders PDFs with a bundled [pdf.js](https://github.com/mozilla/pdf.js), so slides look the same in every browser (no PDF viewer toolbar, sharp on HiDPI screens) and the binary works offline
+- Runs on Linux, Windows and macOS; finds native or Flatpak browsers on Linux
 
 ---
 
@@ -19,6 +21,13 @@ The application compiles into a single portable binary that hosts a local archit
 
 - [Go](https://go.dev/dl/)
 - [Typst](https://typst.app/) (or use your own PDF files)
+
+### Getting the Source
+
+```bash
+git clone https://github.com/MeheheCedy22/pdf-presenter.git
+cd pdf-presenter
+```
 
 ### Compiling the Binary
 
@@ -54,9 +63,23 @@ You can run the application directly through the Go toolchain or execute your co
 ```bash
 # dev
 go run . -pdf ./test.pdf -notes ./test.json
-# standalone
+# standalone (Linux / macOS)
+./pdf-presenter -pdf ./test.pdf -notes ./test.json
+# standalone (Windows)
 pdf-presenter.exe -pdf ./test.pdf -notes ./test.json
+# pre-rendered images instead of a PDF (mode is picked automatically)
+typst compile -f png test.typ "slides/slide-{p}.png"
+./pdf-presenter -images ./slides -notes ./test.json
 ```
+
+### Browsers and Fullscreen
+
+With `-browser auto`, the first browser found is used, in the order Chromium, ungoogled-chromium, Chrome, Edge, Brave, Firefox.
+Chromium-based browsers open as app windows without browser chrome. On Linux a browser installed as a Flatpak (`org.chromium.Chromium`, `com.google.Chrome`, `com.brave.Browser`, `org.mozilla.firefox`, ...) is used when no native one is found. If nothing is found, `xdg-open` / `open` / the Windows default browser is used.
+
+Browsers only allow a page to go fullscreen after a click or key press, and ignore fullscreen launch flags when they're already running. So when `-audience-fullscreen` is on and the audience window isn't fullscreen, it shows *"Click anywhere or press F for fullscreen"*. Drag the window to the projector, then click it.
+
+Launched browsers run in their own session, so pressing Ctrl+C in the terminal stops only the presenter server, not your browser.
 
 ### CLI Flags
 
@@ -72,7 +95,7 @@ The application exposes granular control over presentation parameters:
 | `-open-presenter`       | bool    | `true`   | Automatically trigger the browser initialization for the presenter window.                                            |
 | `-open-audience`        | bool    | `true`   | Automatically trigger the browser initialization for the audience window.                                             |
 | `-audience-fullscreen`  | bool    | `true`   | Force browser structures to launch the audience viewport in full-screen mode.                                         |
-| `-hide-audience-hint`   | bool    | `true`   | Hide the "F = fullscreen" hint in the audience window.                                                                |
+| `-hide-audience-hint`   | bool    | `true`   | Hide the "F = fullscreen" hint in the audience window (the click-for-fullscreen prompt still shows when needed).      |
 | `-browser`              | string  | `"auto"` | Select targeting logic: `auto`, `chromium`, `ungoogled-chromium`, `chrome`, `edge`, `brave`, `firefox`, or `default`. Works on Windows, Linux and macOS; falls back to the system default browser. |
 | `-audience-width`       | int     | `1280`   | Audience window width when not fullscreen.                                                                            |
 | `-audience-height`      | int     | `720`    | Audience window height when not fullscreen.                                                                           |

@@ -39,33 +39,23 @@
       background: #000;
     }
 
-    /* Hack: We scale the iframe slightly wider than the physical screen bounds. 
-  This physically pushes the browser's native PDF scrollbar outside the visible 
-  bounds of the monitor entirely, ensuring absolute borderless viewing.
-*/
-    #stage iframe {
+    #stage canvas,
+    #stage img,
+    #stage .no-more {
       position: absolute;
-      top: -1vh;
-      left: -1vw;
-      width: 102vw;
-      height: 102vh;
-      border: none;
-      background: transparent;
-      overflow: hidden !important;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
       pointer-events: none;
     }
 
-    #stage img {
-      position: absolute;
-      inset: 0;
-      width: 100vw;
-      height: 100vh;
-      max-width: 100vw;
-      max-height: 100vh;
-      border: none;
-      background: transparent;
-      pointer-events: none;
-      object-fit: contain;
+    #stage .no-more {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: #888;
+      font: 24px system-ui, sans-serif;
     }
 
     .hint {
@@ -93,7 +83,6 @@
 
     async function init() {
       await loadConfig();
-      if (cfg.options.hideAudienceHint) $('hint').style.display = 'none';
 
       connectEvents(st => {
         if (st.index === shown) return; // timer-only update
@@ -103,15 +92,30 @@
       bindKeys();
 
       if (cfg.options.audienceFullscreen) {
-        setTimeout(() => document.documentElement.requestFullscreen?.().catch(() => { }), 300);
+        document.documentElement.requestFullscreen?.().catch(() => { });
+        // Browsers only allow fullscreen after a user gesture, so any click on the page enters it.
+        window.addEventListener('click', () => { if (!isFullscreen()) toggleFullscreen(); });
       }
+      document.addEventListener('fullscreenchange', updateHint);
+      window.addEventListener('resize', updateHint);
+      updateHint();
+    }
 
-      // Re-fit the PDF after resizing, debounced so dragging doesn't spawn a viewer per pixel.
-      let resizeTimer;
-      window.addEventListener('resize', () => {
-        clearTimeout(resizeTimer);
-        resizeTimer = setTimeout(() => shown >= 0 && showSlide(stage, shown), 250);
-      });
+    // Also true for a window the browser itself started fullscreen (--start-fullscreen / F11).
+    function isFullscreen() {
+      return !!document.fullscreenElement ||
+        (window.innerWidth >= screen.width && window.innerHeight >= screen.height);
+    }
+
+    function updateHint() {
+      const hint = $('hint');
+      if (cfg.options.audienceFullscreen && !isFullscreen()) {
+        hint.textContent = 'Click anywhere or press F for fullscreen';
+        hint.style.display = '';
+      } else {
+        hint.textContent = 'F = fullscreen';
+        hint.style.display = cfg.options.hideAudienceHint ? 'none' : '';
+      }
     }
 
     init().catch(fail);

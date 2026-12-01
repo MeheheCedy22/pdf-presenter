@@ -1,0 +1,1 @@
+pdfjs-dist 6.4.299 (https://github.com/mozilla/pdf.js), unmodified. Update: npm pack pdfjs-dist@<ver> and copy build/pdf.min.mjs, build/pdf.worker.min.mjs, wasm/, standard_fonts/, iccs/, LICENSE.

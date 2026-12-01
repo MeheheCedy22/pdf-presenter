@@ -6,6 +6,7 @@ const $ = id => document.getElementById(id);
 let cfg = null;
 let index = 0;
 let slideCount = 1;
+let pdfDoc = null;
 
 async function api(path, body) {
   const opts = body === undefined ? undefined : {
@@ -21,18 +22,28 @@ async function api(path, body) {
 async function loadConfig() {
   cfg = await api('/config');
   slideCount = Math.max(1, cfg.slideCount || 1);
+  if (cfg.mode !== 'pdf') return;
+
+  const pdfjs = await import('/pdfjs/pdf.min.mjs');
+  pdfjs.GlobalWorkerOptions.workerSrc = '/pdfjs/pdf.worker.min.mjs';
+  const asset = dir => new URL('/pdfjs/' + dir + '/', location.href).href;
+  pdfDoc = await pdfjs.getDocument({
+    url: new URL(withToken('/deck.pdf'), location.href).href,
+    wasmUrl: asset('wasm'),
+    standardFontDataUrl: asset('standard_fonts'),
+    iccUrl: asset('iccs'),
+    isEvalSupported: false,
+  }).promise;
+  if (pdfDoc.numPages !== slideCount) {
+    console.warn('server counted ' + slideCount + ' slides, pdf.js sees ' + pdfDoc.numPages);
+  }
 }
 
-function slideSrc(i) {
-  if (cfg.mode === 'images') return withToken('/slide/' + i);
-  // #page + view=Fit snaps to the page bounds; the rest hides the viewer chrome.
-  return withToken('/deck.pdf') + '#page=' + (i + 1) +
-    '&view=Fit&pagemode=none&toolbar=0&navpanes=0&scrollbar=0';
-}
-
-// Shows slide i inside root.
+// Shows slide i inside root, re-rendering whenever root changes size.
 function showSlide(root, i) {
+  root.dataset.slide = i;
   root.querySelector('.no-more')?.remove();
+  watchSize(root);
 
   if (cfg.mode === 'images') {
     let img = root.querySelector('img');
@@ -41,28 +52,49 @@ function showSlide(root, i) {
       img.alt = 'Slide';
       root.appendChild(img);
     }
-    const src = slideSrc(i);
+    const src = withToken('/slide/' + i);
     if (img.getAttribute('src') !== src) img.src = src;
-    return;
+    return Promise.resolve();
   }
+  return renderPdfPage(root, i).catch(err => {
+    console.error('render failed:', err);
+    showEnd(root, 'Could not render slide ' + (i + 1));
+  });
+}
 
-  // Browsers ignore #page changes on a loaded PDF viewer, so each slide gets a fresh frame.
-  // The old frame stays underneath until the new one loads, then is removed so viewers don't pile up.
-  const frame = document.createElement('iframe');
-  frame.setAttribute('scrolling', 'no');
-  frame.src = slideSrc(i);
-  root.appendChild(frame);
-  const prune = () => {
-    if (!frame.isConnected) return;
-    const frames = [...root.querySelectorAll('iframe')];
-    frames.slice(0, frames.indexOf(frame)).forEach(f => f.remove());
-  };
-  frame.addEventListener('load', prune, { once: true });
-  setTimeout(prune, 2000); // some PDF viewers never fire load
+// Renders into an off-screen canvas and swaps it in when done, so slides never flash blank.
+async function renderPdfPage(root, i) {
+  const seq = root._seq = (root._seq || 0) + 1;
+  const page = await pdfDoc.getPage(Math.min(i + 1, pdfDoc.numPages));
+  const box = root.getBoundingClientRect();
+  const base = page.getViewport({ scale: 1 });
+  const fit = Math.min(box.width / base.width, box.height / base.height) || 1;
+  const viewport = page.getViewport({ scale: fit * (window.devicePixelRatio || 1) });
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.floor(viewport.width));
+  canvas.height = Math.max(1, Math.floor(viewport.height));
+  await page.render({ canvas, viewport }).promise;
+  if (root._seq !== seq || root.dataset.slide !== String(i)) return; // superseded by a newer render
+  root.querySelectorAll('canvas').forEach(c => c.remove());
+  root.appendChild(canvas);
+}
+
+function watchSize(root) {
+  if (root._observer) return;
+  let timer;
+  root._observer = new ResizeObserver(() => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      if (cfg.mode === 'pdf' && root.dataset.slide !== undefined) showSlide(root, Number(root.dataset.slide));
+    }, 150);
+  });
+  root._observer.observe(root);
 }
 
 function showEnd(root, text) {
-  root.querySelectorAll('iframe, img').forEach(n => n.remove());
+  delete root.dataset.slide;
+  root._seq = (root._seq || 0) + 1; // drop any render still in flight
+  root.querySelectorAll('canvas, img').forEach(n => n.remove());
   if (root.querySelector('.no-more')) return;
   const node = document.createElement('div');
   node.className = 'no-more';

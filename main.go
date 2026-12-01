@@ -6,7 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
-	_ "embed"
+	"embed"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -40,6 +41,11 @@ var audienceHTML string
 
 //go:embed app.js
 var appJS string
+
+// Bundled so slides render identically in every browser, without the built-in PDF viewer's toolbar.
+//
+//go:embed pdfjs
+var pdfjsFS embed.FS
 
 type Deck struct {
 	PDFPath     string
@@ -329,10 +335,13 @@ func LoadDeck(pdfPath, notesPath, imageDir, mode string) (*Deck, error) {
 var (
 	pdfPageRe   = regexp.MustCompile(`/Type\s*/Page\b`) // \b skips /Pages
 	pdfObjStmRe = regexp.MustCompile(`/Type\s*/ObjStm\b`)
+	pdfObjRe    = regexp.MustCompile(`(\d+)\s+\d+\s+obj\b`)
+	pdfFirstRe  = regexp.MustCompile(`/First\s+(\d+)`)
 )
 
-// pdfPageCount counts page objects, including those packed into compressed object streams (PDF 1.5+).
-// shortcut: incrementally-updated PDFs that redefine pages are over-counted; switch to a real PDF parser if that bites.
+// pdfPageCount counts distinct page objects, including those packed into compressed object streams (PDF 1.5+).
+// Pages are keyed by object number, so a page rewritten by an incremental update counts once.
+// shortcut: pages *deleted* by an incremental update still count; switch to a real xref parser if that bites.
 func pdfPageCount(path string) (int, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -341,30 +350,71 @@ func pdfPageCount(path string) (int, error) {
 	if !bytes.HasPrefix(b, []byte("%PDF-")) {
 		return 0, errors.New("not a PDF file")
 	}
-	n := len(pdfPageRe.FindAllIndex(b, -1))
+	pages := map[int]bool{}
+	var compressed [][2]int // object-stream payloads: their raw bytes aren't real objects
+
 	for _, loc := range pdfObjStmRe.FindAllIndex(b, -1) {
-		rest := b[loc[1]:]
-		i := bytes.Index(rest, []byte("stream"))
+		i := bytes.Index(b[loc[1]:], []byte("stream"))
 		if i < 0 {
 			break
 		}
-		// zlib data starts with 0x78, so trimming the EOL can't eat payload bytes.
-		raw := bytes.TrimLeft(rest[i+len("stream"):], "\r\n")
-		if end := bytes.Index(raw, []byte("endstream")); end >= 0 {
-			raw = raw[:end]
+		dict := b[max(0, bytes.LastIndex(b[:loc[0]], []byte("obj"))) : loc[1]+i]
+		start := loc[1] + i + len("stream")
+		for start < len(b) && (b[start] == '\r' || b[start] == '\n') {
+			start++
 		}
-		zr, err := zlib.NewReader(bytes.NewReader(raw))
+		end := len(b)
+		if e := bytes.Index(b[start:], []byte("endstream")); e >= 0 {
+			end = start + e
+		}
+		compressed = append(compressed, [2]int{start, end})
+
+		zr, err := zlib.NewReader(bytes.NewReader(b[start:end]))
 		if err != nil {
 			continue
 		}
 		data, _ := io.ReadAll(io.LimitReader(zr, 64<<20))
-		// Matches in the still-compressed bytes were already counted above; count the real ones instead.
-		n += len(pdfPageRe.FindAllIndex(data, -1)) - len(pdfPageRe.FindAllIndex(raw, -1))
+		m := pdfFirstRe.FindSubmatch(dict)
+		if m == nil {
+			continue
+		}
+		first, _ := strconv.Atoi(string(m[1]))
+		if first > len(data) {
+			continue
+		}
+		// The header is "objnum offset" pairs; offsets are relative to /First and ascending.
+		fields := strings.Fields(string(data[:first]))
+		for _, pm := range pdfPageRe.FindAllIndex(data[first:], -1) {
+			obj := -1
+			for k := 0; k+1 < len(fields); k += 2 {
+				off, _ := strconv.Atoi(fields[k+1])
+				if off > pm[0] {
+					break
+				}
+				obj, _ = strconv.Atoi(fields[k])
+			}
+			pages[obj] = true
+		}
 	}
-	if n == 0 {
+
+	headers := pdfObjRe.FindAllSubmatchIndex(b, -1)
+	for _, pm := range pdfPageRe.FindAllIndex(b, -1) {
+		if slices.ContainsFunc(compressed, func(r [2]int) bool { return pm[0] >= r[0] && pm[0] < r[1] }) {
+			continue
+		}
+		h := sort.Search(len(headers), func(k int) bool { return headers[k][0] > pm[0] }) - 1
+		if h < 0 {
+			pages[-1-pm[0]] = true // no object header (malformed file): count it on its own
+			continue
+		}
+		obj, _ := strconv.Atoi(string(b[headers[h][2]:headers[h][3]]))
+		pages[obj] = true
+	}
+
+	if len(pages) == 0 {
 		return 0, errors.New("no pages found")
 	}
-	return n, nil
+	return len(pages), nil
 }
 
 func existingImages(dir string) ([]string, error) {
@@ -419,6 +469,7 @@ func registerRoutes(mux *http.ServeMux, state *ServerState) {
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 		io.WriteString(w, appJS)
 	})
+	mux.Handle("GET /pdfjs/", http.FileServerFS(pdfjsFS))
 	mux.HandleFunc("GET /presenter", requireToken(state, htmlHandler(presenterHTML)))
 	mux.HandleFunc("GET /audience", requireToken(state, htmlHandler(audienceHTML)))
 	mux.HandleFunc("GET /config", requireToken(state, configHandler(state)))
@@ -699,8 +750,8 @@ func openBrowserWindow(url, browser string, fullscreen bool, width, height int) 
 	}
 	if browser != "default" {
 		for _, c := range browserCandidates(browser) {
-			if path, ok := findExecutable(c); ok {
-				return startDetached(path, browserArgs(c, url, fullscreen, width, height)...)
+			if argv, ok := findBrowser(c); ok {
+				return startDetached(argv[0], append(argv[1:], browserArgs(c, url, fullscreen, width, height)...)...)
 			}
 		}
 		if browser != "auto" {
@@ -736,6 +787,36 @@ func winPath(env string, parts ...string) string {
 		return ""
 	}
 	return filepath.Join(append([]string{base}, parts...)...)
+}
+
+// flatpakIDs maps browser names to their Flathub app IDs (common on Fedora/Silverblue and Steam Deck).
+var flatpakIDs = map[string][]string{
+	"chromium":           {"org.chromium.Chromium", "io.github.ungoogled_software.ungoogled_chromium"},
+	"ungoogled-chromium": {"io.github.ungoogled_software.ungoogled_chromium", "org.chromium.Chromium"},
+	"chrome":             {"com.google.Chrome"},
+	"msedge":             {"com.microsoft.Edge"},
+	"brave":              {"com.brave.Browser"},
+	"firefox":            {"org.mozilla.firefox"},
+}
+
+// findBrowser returns the command line prefix that launches a browser: a native executable, else a Flatpak app.
+func findBrowser(name string) ([]string, bool) {
+	if path, ok := findExecutable(name); ok {
+		return []string{path}, true
+	}
+	if runtime.GOOS != "linux" {
+		return nil, false
+	}
+	flatpak, err := exec.LookPath("flatpak")
+	if err != nil {
+		return nil, false
+	}
+	for _, id := range flatpakIDs[name] {
+		if exec.Command(flatpak, "info", id).Run() == nil {
+			return []string{flatpak, "run", id}, true
+		}
+	}
+	return nil, false
 }
 
 func findExecutable(name string) (string, bool) {
@@ -843,9 +924,10 @@ func openDefaultBrowser(url string) error {
 	}
 }
 
-// startDetached launches a process and reaps it in the background so it doesn't linger as a zombie.
+// startDetached launches a process in its own session (see detach) and reaps it so it doesn't linger as a zombie.
 func startDetached(name string, args ...string) error {
 	cmd := exec.Command(name, args...)
+	detach(cmd)
 	if err := cmd.Start(); err != nil {
 		return err
 	}
