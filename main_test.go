@@ -261,9 +261,9 @@ func TestGotoClampsAndTimer(t *testing.T) {
 	if ev.TimerRun || ev.ElapsedMS < 20 {
 		t.Errorf("after start+pause: %+v", ev)
 	}
-	post(t, api+"timer?token=secret", `{"action":"stop"}`)
+	post(t, api+"timer?token=secret", `{"action":"reset"}`)
 	if ev := state.event("state"); ev.TimerRun || ev.ElapsedMS != 0 {
-		t.Errorf("after stop: %+v", ev)
+		t.Errorf("after reset: %+v", ev)
 	}
 
 	post(t, api+"reset-view?token=secret", `{}`)

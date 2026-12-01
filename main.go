@@ -579,7 +579,7 @@ func timerHandler(state *ServerState) http.HandlerFunc {
 				state.Timer.Running = false
 				state.Timer.Accumulated += now.Sub(state.Timer.StartedAt)
 			}
-		case "stop":
+		case "reset":
 			state.Timer.Running = false
 			state.Timer.Accumulated = 0
 		default:

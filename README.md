@@ -15,6 +15,20 @@ The application compiles into a single portable binary that hosts a local archit
 
 ---
 
+## Screenshots
+
+Both windows show the bundled `test.typ` deck with `test.json` notes.
+
+**Presenter console**: current slide, next-slide preview, speaker notes and timer.
+
+![Presenter console showing slide 2 of 4, the next-slide preview, speaker notes and a running timer](docs/presenter.png)
+
+**Audience window**: only the current slide, kept in sync with the console.
+
+![Audience window showing slide 2 full-window](docs/audience.png)
+
+---
+
 ## Installation and Setup
 
 ## Prerequisites

@@ -196,7 +196,7 @@
       <button onclick="timerAction('start')">Start</button>
       <button onclick="timerAction('pause')">Pause</button>
       <button onclick="timerAction('unpause')">Resume</button>
-      <button onclick="timerAction('stop')">Stop</button>
+      <button onclick="timerAction('reset')">Reset</button>
     </div>
 
     <span class="spacer"></span>
@@ -244,7 +244,7 @@
       connectEvents(applyState);
       bindKeys(k => {
         if (k !== 'r' && k !== 'R') return false;
-        timerAction('stop');
+        timerAction('reset');
         return true;
       });
       setInterval(updateTimerDisplay, 250);
