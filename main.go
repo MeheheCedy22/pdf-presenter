@@ -1,15 +1,18 @@
 package main
 
 import (
+	"bytes"
+	"compress/zlib"
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	_ "embed"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
-	"html/template"
+	"io"
 	"io/fs"
 	"log"
 	"mime"
@@ -19,6 +22,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -33,6 +37,9 @@ var presenterHTML string
 
 //go:embed audience.html
 var audienceHTML string
+
+//go:embed app.js
+var appJS string
 
 type Deck struct {
 	PDFPath     string
@@ -86,19 +93,18 @@ type Event struct {
 }
 
 type Config struct {
-	PDFPath     string    `json:"pdfPath"`
-	PDFFileName string    `json:"pdfFileName"`
-	Mode        string    `json:"mode"`
-	SlideCount  int       `json:"slideCount"`
-	Token       string    `json:"token"`
-	Options     UIOptions `json:"options"`
+	PDFFileName string         `json:"pdfFileName"`
+	Mode        string         `json:"mode"`
+	SlideCount  int            `json:"slideCount"`
+	Notes       map[int]string `json:"notes"`
+	Options     UIOptions      `json:"options"`
 }
 
 func main() {
 	pdfPath := flag.String("pdf", "", "Path to PDF slide deck")
 	notesPath := flag.String("notes", "", "Path to JSON notes file")
 	imageDir := flag.String("images", "", "Optional directory of pre-rendered slide images")
-	mode := flag.String("mode", "pdf", "Display mode: pdf or images")
+	mode := flag.String("mode", "", "Display mode: pdf or images (default: pdf if -pdf is given, else images)")
 	port := flag.Int("port", 6767, "Local port")
 
 	openPresenter := flag.Bool("open-presenter", true, "Open presenter window automatically")
@@ -191,41 +197,45 @@ func main() {
 	fmt.Println("--------------------------------------")
 	fmt.Println("Press Ctrl+C to shut down cleanly.")
 
-	if options.OpenPresenter {
-		_ = openBrowserWindow(presenterURL, options.Browser, false, options.PresenterWidth, options.PresenterHeight)
-	}
+	// Cancelled on Ctrl+C; request contexts derive from it so open event streams end and Shutdown doesn't hang.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
-	if options.OpenAudience {
-		time.Sleep(500 * time.Millisecond)
-		_ = openBrowserWindow(audienceURL, options.Browser, options.AudienceFullscreen, options.AudienceWidth, options.AudienceHeight)
-	}
-
-	// Create HTTP Server with hardened timeouts
 	server := &http.Server{
-		Handler:      mux,
+		Handler:      localOnly(mux),
 		ReadTimeout:  5 * time.Second,
-		WriteTimeout: 10 * time.Second,
+		WriteTimeout: 10 * time.Second, // the event stream lifts this per request
 		IdleTimeout:  120 * time.Second,
+		BaseContext:  func(net.Listener) context.Context { return ctx },
 	}
 
-	// Run server in a goroutine
 	go func() {
 		if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("Fatal HTTP Server Error: %v", err)
 		}
 	}()
 
-	// Graceful shutdown listener
-	quit := make(chan os.Signal, 1)
-	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
-	<-quit
+	if options.OpenPresenter {
+		if err := openBrowserWindow(presenterURL, options.Browser, false, options.PresenterWidth, options.PresenterHeight); err != nil {
+			log.Printf("Could not open presenter window: %v", err)
+		}
+	}
+
+	if options.OpenAudience {
+		time.Sleep(500 * time.Millisecond)
+		if err := openBrowserWindow(audienceURL, options.Browser, options.AudienceFullscreen, options.AudienceWidth, options.AudienceHeight); err != nil {
+			log.Printf("Could not open audience window: %v", err)
+		}
+	}
+
+	<-ctx.Done()
 
 	fmt.Println("\nShutting down presenter server gracefully...")
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	if err := server.Shutdown(ctx); err != nil {
-		log.Fatalf("Server forced to shutdown: %v", err)
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		log.Printf("Server forced to shutdown: %v", err)
 	}
 	fmt.Println("Shutdown complete.")
 }
@@ -234,6 +244,9 @@ func LoadDeck(pdfPath, notesPath, imageDir, mode string) (*Deck, error) {
 	mode = strings.ToLower(strings.TrimSpace(mode))
 	if mode == "" {
 		mode = "pdf"
+		if pdfPath == "" && imageDir != "" {
+			mode = "images"
+		}
 	}
 
 	if mode != "pdf" && mode != "images" {
@@ -297,27 +310,61 @@ func LoadDeck(pdfPath, notesPath, imageDir, mode string) (*Deck, error) {
 		if deck.PDFPath == "" {
 			return nil, errors.New("-mode pdf requires a valid -pdf file")
 		}
-		deck.SlideCount = inferSlideCount(deck.Notes, len(deck.ImageFiles))
+		n, err := pdfPageCount(deck.PDFPath)
+		if err != nil {
+			return nil, fmt.Errorf("cannot determine page count of %s: %w", deck.PDFFileName, err)
+		}
+		deck.SlideCount = n
 	}
 
-	if deck.SlideCount <= 0 {
-		deck.SlideCount = 1
+	for n := range deck.Notes {
+		if n > deck.SlideCount {
+			log.Printf("Warning: notes exist for slide %d but the deck only has %d slides", n, deck.SlideCount)
+		}
 	}
 
 	return deck, nil
 }
 
-func inferSlideCount(notes map[int]string, imageCount int) int {
-	maxSlide := imageCount
-	for n := range notes {
-		if n > maxSlide {
-			maxSlide = n
+var (
+	pdfPageRe   = regexp.MustCompile(`/Type\s*/Page\b`) // \b skips /Pages
+	pdfObjStmRe = regexp.MustCompile(`/Type\s*/ObjStm\b`)
+)
+
+// pdfPageCount counts page objects, including those packed into compressed object streams (PDF 1.5+).
+// shortcut: incrementally-updated PDFs that redefine pages are over-counted; switch to a real PDF parser if that bites.
+func pdfPageCount(path string) (int, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return 0, err
+	}
+	if !bytes.HasPrefix(b, []byte("%PDF-")) {
+		return 0, errors.New("not a PDF file")
+	}
+	n := len(pdfPageRe.FindAllIndex(b, -1))
+	for _, loc := range pdfObjStmRe.FindAllIndex(b, -1) {
+		rest := b[loc[1]:]
+		i := bytes.Index(rest, []byte("stream"))
+		if i < 0 {
+			break
 		}
+		// zlib data starts with 0x78, so trimming the EOL can't eat payload bytes.
+		raw := bytes.TrimLeft(rest[i+len("stream"):], "\r\n")
+		if end := bytes.Index(raw, []byte("endstream")); end >= 0 {
+			raw = raw[:end]
+		}
+		zr, err := zlib.NewReader(bytes.NewReader(raw))
+		if err != nil {
+			continue
+		}
+		data, _ := io.ReadAll(io.LimitReader(zr, 64<<20))
+		// Matches in the still-compressed bytes were already counted above; count the real ones instead.
+		n += len(pdfPageRe.FindAllIndex(data, -1)) - len(pdfPageRe.FindAllIndex(raw, -1))
 	}
-	if maxSlide == 0 {
-		return 1
+	if n == 0 {
+		return 0, errors.New("no pages found")
 	}
-	return maxSlide
+	return n, nil
 }
 
 func existingImages(dir string) ([]string, error) {
@@ -365,25 +412,43 @@ func loadNotes(path string) (map[int]string, error) {
 }
 
 func registerRoutes(mux *http.ServeMux, state *ServerState) {
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/presenter?token="+state.Token, http.StatusFound)
 	})
-	mux.HandleFunc("/presenter", requireToken(state, presenterHandler(state)))
-	mux.HandleFunc("/audience", requireToken(state, audienceHandler(state)))
-	mux.HandleFunc("/config", requireToken(state, configHandler(state)))
-	mux.HandleFunc("/notes/", requireToken(state, notesHandler(state)))
-	mux.HandleFunc("/state", requireToken(state, stateHandler(state)))
-	mux.HandleFunc("/events", requireToken(state, eventsHandler(state)))
-	mux.HandleFunc("/api/goto", requireToken(state, gotoHandler(state)))
-	mux.HandleFunc("/api/timer", requireToken(state, timerHandler(state)))
-	mux.HandleFunc("/api/reset-view", requireToken(state, resetViewHandler(state)))
-	mux.HandleFunc("/deck.pdf", requireToken(state, pdfHandler(state)))
-	mux.HandleFunc("/slide/", requireToken(state, slideImageHandler(state)))
+	mux.HandleFunc("GET /app.js", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+		io.WriteString(w, appJS)
+	})
+	mux.HandleFunc("GET /presenter", requireToken(state, htmlHandler(presenterHTML)))
+	mux.HandleFunc("GET /audience", requireToken(state, htmlHandler(audienceHTML)))
+	mux.HandleFunc("GET /config", requireToken(state, configHandler(state)))
+	mux.HandleFunc("GET /state", requireToken(state, stateHandler(state)))
+	mux.HandleFunc("GET /events", requireToken(state, eventsHandler(state)))
+	mux.HandleFunc("POST /api/goto", requireToken(state, gotoHandler(state)))
+	mux.HandleFunc("POST /api/timer", requireToken(state, timerHandler(state)))
+	mux.HandleFunc("POST /api/reset-view", requireToken(state, resetViewHandler(state)))
+	mux.HandleFunc("GET /deck.pdf", requireToken(state, pdfHandler(state)))
+	mux.HandleFunc("GET /slide/{n}", requireToken(state, slideImageHandler(state)))
+}
+
+// localOnly rejects requests whose Host isn't loopback, which blocks DNS-rebinding pages from reading the token via "/".
+func localOnly(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host, _, err := net.SplitHostPort(r.Host)
+		if err != nil {
+			host = r.Host
+		}
+		if host != "127.0.0.1" && host != "localhost" {
+			http.Error(w, "Forbidden: Invalid host", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func requireToken(state *ServerState, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("token") != state.Token {
+		if subtle.ConstantTimeCompare([]byte(r.URL.Query().Get("token")), []byte(state.Token)) != 1 {
 			http.Error(w, "Forbidden: Invalid or missing session token", http.StatusForbidden)
 			return
 		}
@@ -391,15 +456,10 @@ func requireToken(state *ServerState, next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-func presenterHandler(state *ServerState) http.HandlerFunc {
+func htmlHandler(page string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		renderHTML(w, presenterHTML)
-	}
-}
-
-func audienceHandler(state *ServerState) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		renderHTML(w, audienceHTML)
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		io.WriteString(w, page)
 	}
 }
 
@@ -407,11 +467,10 @@ func configHandler(state *ServerState) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		state.mu.RLock()
 		cfg := Config{
-			PDFPath:     state.Deck.PDFPath,
 			PDFFileName: state.Deck.PDFFileName,
 			Mode:        state.Deck.Mode,
 			SlideCount:  state.Deck.SlideCount,
-			Token:       state.Token,
+			Notes:       state.Deck.Notes,
 			Options:     state.Options,
 		}
 		state.mu.RUnlock()
@@ -425,30 +484,8 @@ func stateHandler(state *ServerState) http.HandlerFunc {
 	}
 }
 
-func notesHandler(state *ServerState) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		s := strings.TrimPrefix(r.URL.Path, "/notes/")
-		n, err := strconv.Atoi(s)
-		if err != nil || n <= 0 {
-			http.Error(w, "Bad Request: Invalid slide index", http.StatusBadRequest)
-			return
-		}
-		state.mu.RLock()
-		note := state.Deck.Notes[n]
-		state.mu.RUnlock()
-		if strings.TrimSpace(note) == "" {
-			note = "No notes available for this slide."
-		}
-		writeJSON(w, map[string]string{"note": note})
-	}
-}
-
 func gotoHandler(state *ServerState) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
-			return
-		}
 		var body struct {
 			Index int `json:"index"`
 		}
@@ -463,10 +500,6 @@ func gotoHandler(state *ServerState) http.HandlerFunc {
 
 func resetViewHandler(state *ServerState) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
-			return
-		}
 		state.GoTo(0)
 		writeJSON(w, map[string]string{"status": "ok"})
 	}
@@ -474,10 +507,6 @@ func resetViewHandler(state *ServerState) http.HandlerFunc {
 
 func timerHandler(state *ServerState) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
-			return
-		}
 		var body struct {
 			Action string `json:"action"`
 		}
@@ -502,6 +531,10 @@ func timerHandler(state *ServerState) http.HandlerFunc {
 		case "stop":
 			state.Timer.Running = false
 			state.Timer.Accumulated = 0
+		default:
+			state.mu.Unlock()
+			http.Error(w, "Bad Request: Unknown timer action", http.StatusBadRequest)
+			return
 		}
 		state.mu.Unlock()
 
@@ -512,22 +545,21 @@ func timerHandler(state *ServerState) http.HandlerFunc {
 
 func eventsHandler(state *ServerState) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.Header().Set("Cache-Control", "no-cache")
-		w.Header().Set("Connection", "keep-alive")
-
-		flusher, ok := w.(http.Flusher)
-		if !ok {
+		rc := http.NewResponseController(w)
+		// The stream lives for the whole talk; the server-wide WriteTimeout would cut it every 10s.
+		if err := rc.SetWriteDeadline(time.Time{}); err != nil {
 			http.Error(w, "Internal Server Error: Streaming unsupported", http.StatusInternalServerError)
 			return
 		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
 
 		ch := make(chan Event, 8)
 		state.addClient(ch)
 		defer state.removeClient(ch)
 
 		writeSSE(w, state.event("state"))
-		flusher.Flush()
+		rc.Flush()
 
 		for {
 			select {
@@ -535,7 +567,9 @@ func eventsHandler(state *ServerState) http.HandlerFunc {
 				return
 			case ev := <-ch:
 				writeSSE(w, ev)
-				flusher.Flush()
+				if rc.Flush() != nil {
+					return
+				}
 			}
 		}
 	}
@@ -558,21 +592,17 @@ func pdfHandler(state *ServerState) http.HandlerFunc {
 
 func slideImageHandler(state *ServerState) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		s := strings.TrimPrefix(r.URL.Path, "/slide/")
-		n, err := strconv.Atoi(s)
+		n, err := strconv.Atoi(r.PathValue("n"))
 
 		state.mu.RLock()
-		imagesLen := len(state.Deck.ImageFiles)
+		images := state.Deck.ImageFiles
 		state.mu.RUnlock()
 
-		if err != nil || n < 0 || n >= imagesLen {
+		if err != nil || n < 0 || n >= len(images) {
 			http.NotFound(w, r)
 			return
 		}
-
-		state.mu.RLock()
-		path := state.Deck.ImageFiles[n]
-		state.mu.RUnlock()
+		path := images[n]
 
 		ext := strings.ToLower(filepath.Ext(path))
 		if ct := mime.TypeByExtension(ext); ct != "" {
@@ -654,19 +684,6 @@ func writeSSE(w http.ResponseWriter, ev Event) {
 	fmt.Fprintf(w, "data: %s\n\n", b)
 }
 
-func renderHTML(w http.ResponseWriter, source string) {
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	t, err := template.New("page").Parse(source)
-	if err != nil {
-		http.Error(w, "Internal Server Error: Template parse failure", http.StatusInternalServerError)
-		log.Printf("Template parse error: %v", err)
-		return
-	}
-	if err := t.Execute(w, nil); err != nil {
-		log.Printf("Template execution error: %v", err)
-	}
-}
-
 func randomToken(n int) (string, error) {
 	b := make([]byte, n)
 	if _, err := rand.Read(b); err != nil {
@@ -676,24 +693,19 @@ func randomToken(n int) (string, error) {
 }
 
 func openBrowserWindow(url, browser string, fullscreen bool, width, height int) error {
-	if runtime.GOOS != "windows" {
-		return openDefaultBrowser(url)
-	}
 	browser = strings.ToLower(strings.TrimSpace(browser))
 	if browser == "" {
 		browser = "auto"
 	}
-	if browser == "default" {
-		return openDefaultBrowser(url)
-	}
-	candidates := browserCandidates(browser)
-	for _, c := range candidates {
-		path, ok := findExecutable(c)
-		if !ok {
-			continue
+	if browser != "default" {
+		for _, c := range browserCandidates(browser) {
+			if path, ok := findExecutable(c); ok {
+				return startDetached(path, browserArgs(c, url, fullscreen, width, height)...)
+			}
 		}
-		args := browserArgs(c, url, fullscreen, width, height)
-		return exec.Command(path, args...).Start()
+		if browser != "auto" {
+			log.Printf("Browser %q not found, falling back to the system default", browser)
+		}
 	}
 	return openDefaultBrowser(url)
 }
@@ -717,48 +729,61 @@ func browserCandidates(browser string) []string {
 	}
 }
 
+// winPath joins a Windows install location, or returns "" when the env var is unset (i.e. not on Windows).
+func winPath(env string, parts ...string) string {
+	base := os.Getenv(env)
+	if base == "" {
+		return ""
+	}
+	return filepath.Join(append([]string{base}, parts...)...)
+}
+
 func findExecutable(name string) (string, bool) {
 	names := map[string][]string{
 		"chromium": {
-			"chromium.exe",
-			"ungoogled-chromium.exe",
-			filepath.Join(os.Getenv("ProgramFiles"), "Chromium", "Application", "chrome.exe"),
-			filepath.Join(os.Getenv("ProgramFiles"), "Chromium", "chrome.exe"),
-			filepath.Join(os.Getenv("LOCALAPPDATA"), "Chromium", "Application", "chrome.exe"),
-			filepath.Join(os.Getenv("LOCALAPPDATA"), "Chromium", "chrome.exe"),
-			filepath.Join(os.Getenv("ProgramFiles"), "ungoogled-chromium", "chrome.exe"),
-			filepath.Join(os.Getenv("LOCALAPPDATA"), "ungoogled-chromium", "chrome.exe"),
+			"chromium", "chromium-browser", "ungoogled-chromium",
+			winPath("ProgramFiles", "Chromium", "Application", "chrome.exe"),
+			winPath("ProgramFiles", "Chromium", "chrome.exe"),
+			winPath("LOCALAPPDATA", "Chromium", "Application", "chrome.exe"),
+			winPath("LOCALAPPDATA", "Chromium", "chrome.exe"),
+			winPath("ProgramFiles", "ungoogled-chromium", "chrome.exe"),
+			winPath("LOCALAPPDATA", "ungoogled-chromium", "chrome.exe"),
+			"/Applications/Chromium.app/Contents/MacOS/Chromium",
 		},
 		"ungoogled-chromium": {
-			"ungoogled-chromium.exe",
-			"chromium.exe",
-			filepath.Join(os.Getenv("ProgramFiles"), "ungoogled-chromium", "chrome.exe"),
-			filepath.Join(os.Getenv("LOCALAPPDATA"), "ungoogled-chromium", "chrome.exe"),
-			filepath.Join(os.Getenv("ProgramFiles"), "Chromium", "Application", "chrome.exe"),
-			filepath.Join(os.Getenv("LOCALAPPDATA"), "Chromium", "Application", "chrome.exe"),
+			"ungoogled-chromium", "chromium", "chromium-browser",
+			winPath("ProgramFiles", "ungoogled-chromium", "chrome.exe"),
+			winPath("LOCALAPPDATA", "ungoogled-chromium", "chrome.exe"),
+			winPath("ProgramFiles", "Chromium", "Application", "chrome.exe"),
+			winPath("LOCALAPPDATA", "Chromium", "Application", "chrome.exe"),
+			"/Applications/Chromium.app/Contents/MacOS/Chromium",
 		},
 		"chrome": {
-			"chrome.exe",
-			filepath.Join(os.Getenv("ProgramFiles"), "Google", "Chrome", "Application", "chrome.exe"),
-			filepath.Join(os.Getenv("ProgramFiles(x86)"), "Google", "Chrome", "Application", "chrome.exe"),
-			filepath.Join(os.Getenv("LOCALAPPDATA"), "Google", "Chrome", "Application", "chrome.exe"),
+			"google-chrome", "google-chrome-stable", "chrome",
+			winPath("ProgramFiles", "Google", "Chrome", "Application", "chrome.exe"),
+			winPath("ProgramFiles(x86)", "Google", "Chrome", "Application", "chrome.exe"),
+			winPath("LOCALAPPDATA", "Google", "Chrome", "Application", "chrome.exe"),
+			"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
 		},
 		"msedge": {
-			"msedge.exe",
-			filepath.Join(os.Getenv("ProgramFiles(x86)"), "Microsoft", "Edge", "Application", "msedge.exe"),
-			filepath.Join(os.Getenv("ProgramFiles"), "Microsoft", "Edge", "Application", "msedge.exe"),
-			filepath.Join(os.Getenv("LOCALAPPDATA"), "Microsoft", "Edge", "Application", "msedge.exe"),
+			"microsoft-edge", "microsoft-edge-stable", "msedge",
+			winPath("ProgramFiles(x86)", "Microsoft", "Edge", "Application", "msedge.exe"),
+			winPath("ProgramFiles", "Microsoft", "Edge", "Application", "msedge.exe"),
+			winPath("LOCALAPPDATA", "Microsoft", "Edge", "Application", "msedge.exe"),
+			"/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
 		},
 		"brave": {
-			"brave.exe",
-			filepath.Join(os.Getenv("ProgramFiles"), "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
-			filepath.Join(os.Getenv("ProgramFiles(x86)"), "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
-			filepath.Join(os.Getenv("LOCALAPPDATA"), "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+			"brave-browser", "brave",
+			winPath("ProgramFiles", "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+			winPath("ProgramFiles(x86)", "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+			winPath("LOCALAPPDATA", "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+			"/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
 		},
 		"firefox": {
-			"firefox.exe",
-			filepath.Join(os.Getenv("ProgramFiles"), "Mozilla Firefox", "firefox.exe"),
-			filepath.Join(os.Getenv("ProgramFiles(x86)"), "Mozilla Firefox", "firefox.exe"),
+			"firefox",
+			winPath("ProgramFiles", "Mozilla Firefox", "firefox.exe"),
+			winPath("ProgramFiles(x86)", "Mozilla Firefox", "firefox.exe"),
+			"/Applications/Firefox.app/Contents/MacOS/firefox",
 		},
 	}
 	list := names[name]
@@ -769,12 +794,13 @@ func findExecutable(name string) (string, bool) {
 		if candidate == "" {
 			continue
 		}
-		if strings.Contains(candidate, string(os.PathSeparator)) {
+		if filepath.IsAbs(candidate) {
 			if _, err := os.Stat(candidate); err == nil {
 				return candidate, true
 			}
 			continue
 		}
+		// LookPath adds .exe on Windows via PATHEXT.
 		if path, err := exec.LookPath(candidate); err == nil {
 			return path, true
 		}
@@ -796,11 +822,11 @@ func browserArgs(browser, url string, fullscreen bool, width, height int) []stri
 		}
 		return args
 	case "firefox":
-		args := []string{"-new-window", url}
+		var args []string
 		if width > 0 && height > 0 {
-			args = append(args, fmt.Sprintf("-width=%d", width), fmt.Sprintf("-height=%d", height))
+			args = append(args, "-width", strconv.Itoa(width), "-height", strconv.Itoa(height))
 		}
-		return args
+		return append(args, "-new-window", url)
 	default:
 		return []string{url}
 	}
@@ -809,12 +835,22 @@ func browserArgs(browser, url string, fullscreen bool, width, height int) []stri
 func openDefaultBrowser(url string) error {
 	switch runtime.GOOS {
 	case "windows":
-		return exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start()
+		return startDetached("rundll32", "url.dll,FileProtocolHandler", url)
 	case "darwin":
-		return exec.Command("open", url).Start()
+		return startDetached("open", url)
 	default:
-		return exec.Command("xdg-open", url).Start()
+		return startDetached("xdg-open", url)
 	}
+}
+
+// startDetached launches a process and reaps it in the background so it doesn't linger as a zombie.
+func startDetached(name string, args ...string) error {
+	cmd := exec.Command(name, args...)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go cmd.Wait()
+	return nil
 }
 
 func naturalLess(a, b string) bool {

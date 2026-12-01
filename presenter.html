@@ -139,7 +139,6 @@
     .no-more {
       position: absolute;
       inset: 0;
-      display: none;
       width: 100%;
       height: 100%;
       border: 0;
@@ -153,11 +152,7 @@
       object-fit: contain;
     }
 
-    .slidebox .active-slide {
-      display: block;
-    }
-
-    .no-more.active-slide {
+    .no-more {
       display: flex;
       align-items: center;
       justify-content: center;
@@ -179,6 +174,15 @@
 
     .spacer {
       flex: 1;
+    }
+
+    body.disconnected header {
+      background: #5a1d1d;
+    }
+
+    body.disconnected #counter::after {
+      content: ' · disconnected';
+      color: #f99;
     }
 
     #timer {
@@ -229,205 +233,62 @@
     </section>
   </main>
 
+  <script src="/app.js"></script>
   <script>
-    const params = new URLSearchParams(location.search);
-    const token = params.get('token') || '';
-
-    let cfg = null;
-    let index = 0;
-    let slideCount = 1;
-
     let timerRunning = false;
-    let timerAccumulated = 0;
-    let timerStartedAt = 0;
-    const slideCaches = {};
+    let timerBase = 0;     // elapsed ms reported by the server
+    let timerSyncedAt = 0; // local time of that report
+    let shown = -1;
 
     async function init() {
-      cfg = await fetchJSON('/config?token=' + encodeURIComponent(token));
-      slideCount = Math.max(1, cfg.slideCount || 1);
-
-      document.getElementById('previews').style.gridTemplateColumns =
+      await loadConfig();
+      $('previews').style.gridTemplateColumns =
         'minmax(0, ' + cfg.options.presenterCurrentFr + 'fr) minmax(0, ' + cfg.options.presenterNextFr + 'fr)';
+      $('timer').style.fontSize = cfg.options.timerFontPx + 'px';
+      $('notes').style.fontSize = cfg.options.notesFontPx + 'px';
+      if (cfg.pdfFileName) document.title = cfg.pdfFileName + ' – Presenter';
 
-      document.getElementById('timer').style.fontSize = cfg.options.timerFontPx + 'px';
-      document.getElementById('notes').style.fontSize = cfg.options.notesFontPx + 'px';
-
-      initSlideBox('current');
-      initSlideBox('nextslide');
-
-      const st = await fetchJSON('/state?token=' + encodeURIComponent(token));
-      applyState(st);
-
-      connectEvents();
-      setInterval(tickTimer, 250);
+      connectEvents(applyState);
+      bindKeys(k => {
+        if (k !== 'r' && k !== 'R') return false;
+        timerAction('stop');
+        return true;
+      });
+      setInterval(updateTimerDisplay, 250);
     }
 
-    function initSlideBox(id) {
-      slideCaches[id] = {
-        root: document.getElementById(id),
-        nodes: new Map()
-      };
-    }
-
-    function connectEvents() {
-      const ev = new EventSource('/events?token=' + encodeURIComponent(token));
-      ev.onmessage = e => applyState(JSON.parse(e.data));
-      ev.addEventListener('state', e => applyState(JSON.parse(e.data)));
-      ev.addEventListener('timer', e => applyState(JSON.parse(e.data)));
-    }
-
-    async function fetchJSON(url, options) {
-      const r = await fetch(url, options);
-      if (!r.ok) throw new Error(await r.text());
-      return await r.json();
-    }
-
-    async function applyState(st) {
-      index = st.index || 0;
-      slideCount = st.slides || slideCount;
-
-      timerRunning = st.timerRun || false;
-      timerAccumulated = st.elapsedMs || 0;
-      if (timerRunning) {
-        timerStartedAt = Date.now();
-      }
+    function applyState(st) {
+      timerRunning = st.timerRun;
+      timerBase = st.elapsedMs;
+      timerSyncedAt = Date.now();
       updateTimerDisplay();
 
-      const currentPage = index + 1;
-      const hasNext = index + 1 < slideCount;
-      const nextIndex = index + 1;
+      if (st.index === shown) return; // timer-only update: don't reload the slides
+      shown = st.index;
 
-      document.getElementById('counter').textContent = 'Slide ' + currentPage + ' / ' + slideCount;
-      document.getElementById('currentPageLabel').textContent = 'Page ' + currentPage + ' / ' + slideCount;
-      document.getElementById('nextPageLabel').textContent = hasNext ? 'Page ' + (nextIndex + 1) + ' / ' + slideCount : 'End';
-      document.getElementById('notesPageLabel').textContent = 'Page ' + currentPage;
+      const page = shown + 1;
+      const hasNext = page < slideCount;
+      $('counter').textContent = 'Slide ' + page + ' / ' + slideCount;
+      $('currentPageLabel').textContent = 'Page ' + page + ' / ' + slideCount;
+      $('nextPageLabel').textContent = hasNext ? 'Page ' + (page + 1) + ' / ' + slideCount : 'End';
+      $('notesPageLabel').textContent = 'Page ' + page;
 
-      showSlide('current', index);
+      showSlide($('current'), shown);
+      if (hasNext) showSlide($('nextslide'), shown + 1);
+      else showEnd($('nextslide'), 'No more slides');
 
-      if (hasNext) {
-        showSlide('nextslide', nextIndex);
-      } else {
-        showNoMore('nextslide');
-      }
-
-      const n = await fetchJSON('/notes/' + currentPage + '?token=' + encodeURIComponent(token));
-      document.getElementById('notes').textContent = n.note;
-    }
-
-    function slideSrc(i) {
-      if (cfg.mode === 'images') {
-        return '/slide/' + i + '?token=' + encodeURIComponent(token);
-      }
-
-      const page = i + 1;
-      // Use #page combined with view=Fit to snap exact boundaries without adjacent bleed
-      return '/deck.pdf?token=' + encodeURIComponent(token) +
-        '#page=' + page +
-        '&view=Fit' +
-        '&pagemode=none' +
-        '&toolbar=0' +
-        '&navpanes=0' +
-        '&scrollbar=0';
-    }
-
-    function ensureSlide(boxID, i) {
-      if (i < 0 || i >= slideCount) {
-        return null;
-      }
-
-      const cache = slideCaches[boxID];
-      if (cache.nodes.has(i)) {
-        return cache.nodes.get(i);
-      }
-
-      let node;
-      if (cfg.mode === 'images') {
-        node = document.createElement('img');
-        node.alt = 'slide';
-        node.decoding = 'async';
-        node.loading = 'eager';
-        node.src = slideSrc(i);
-      } else {
-        node = document.createElement('iframe');
-        node.setAttribute('scrolling', 'no');
-        node.setAttribute('loading', 'eager');
-        node.src = slideSrc(i);
-      }
-
-      node.dataset.slideIndex = String(i);
-      cache.root.appendChild(node);
-      cache.nodes.set(i, node);
-
-      return node;
-    }
-
-    function hideAll(boxID) {
-      const cache = slideCaches[boxID];
-      for (const child of cache.nodes.values()) {
-        child.classList.remove('active-slide');
-      }
-    }
-
-    function showSlide(boxID, i) {
-      const cache = slideCaches[boxID];
-      const noMore = cache.root.querySelector('.no-more');
-
-      if (noMore) {
-        noMore.classList.remove('active-slide');
-      }
-
-      // Complete iframe rebuild to force browsers to respect #page scaling parameters
-      if (cfg.mode !== 'images') {
-        if (cache.nodes.has(i)) {
-          const oldNode = cache.nodes.get(i);
-          if (oldNode.parentNode) oldNode.parentNode.removeChild(oldNode);
-          cache.nodes.delete(i);
-        }
-      }
-
-      const node = ensureSlide(boxID, i);
-      hideAll(boxID);
-
-      if (node) {
-        node.classList.add('active-slide');
-      }
-    }
-
-    function showNoMore(boxID) {
-      const cache = slideCaches[boxID];
-      hideAll(boxID);
-      let node = cache.root.querySelector('.no-more');
-      if (!node) {
-        node = document.createElement('div');
-        node.className = 'no-more';
-        node.textContent = 'No more slides';
-        cache.root.appendChild(node);
-      }
-      node.classList.add('active-slide');
-    }
-
-    async function goTo(i) {
-      i = Math.max(0, Math.min(slideCount - 1, i));
-      await fetchJSON('/api/goto?token=' + encodeURIComponent(token), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ index: i })
-      });
+      $('notes').textContent = (cfg.notes && cfg.notes[page] || '').trim() || 'No notes available for this slide.';
     }
 
     function next() { goTo(index + 1); }
     function prev() { goTo(index - 1); }
 
-    async function resetView() {
-      await fetchJSON('/api/reset-view?token=' + encodeURIComponent(token), { method: 'POST' });
+    function resetView() {
+      api('/api/reset-view', {}).catch(err => console.error('reset failed:', err));
     }
 
-    async function timerAction(action) {
-      await fetchJSON('/api/timer?token=' + encodeURIComponent(token), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action })
-      });
+    function timerAction(action) {
+      api('/api/timer', { action }).catch(err => console.error('timer failed:', err));
     }
 
     function openAudience() {
@@ -435,74 +296,18 @@
         'popup=yes,width=' + cfg.options.audienceWidth +
         ',height=' + cfg.options.audienceHeight +
         ',menubar=no,toolbar=no,location=no,status=no,scrollbars=no,resizable=yes';
-
-      const w = window.open(
-        '/audience?token=' + encodeURIComponent(token),
-        'typst_pdf_presenter_audience',
-        features
-      );
+      const w = window.open(withToken('/audience'), 'typst_pdf_presenter_audience', features);
       if (w) w.focus();
     }
 
-    function toggleFullscreen() {
-      if (!document.fullscreenElement) {
-        document.documentElement.requestFullscreen();
-      } else {
-        document.exitFullscreen();
-      }
-    }
-
-    function tickTimer() {
-      if (!timerRunning) return;
-      updateTimerDisplay();
-    }
-
     function updateTimerDisplay() {
-      let ms = timerAccumulated;
-      if (timerRunning) {
-        ms += (Date.now() - timerStartedAt);
-      }
-      document.getElementById('timer').textContent = formatTime(ms);
-    }
-
-    function formatTime(ms) {
-      if (ms < 0) ms = 0;
+      const ms = Math.max(0, timerBase + (timerRunning ? Date.now() - timerSyncedAt : 0));
       const total = Math.floor(ms / 1000);
-      const h = Math.floor(total / 3600);
-      const m = Math.floor((total % 3600) / 60);
-      const s = total % 60;
-
-      return String(h).padStart(2, '0') + ':' +
-        String(m).padStart(2, '0') + ':' +
-        String(s).padStart(2, '0');
+      const pad = n => String(n).padStart(2, '0');
+      $('timer').textContent = pad(Math.floor(total / 3600)) + ':' + pad(Math.floor(total / 60) % 60) + ':' + pad(total % 60);
     }
 
-    window.addEventListener('keydown', e => {
-      if (['ArrowRight', 'ArrowDown', ' ', 'PageDown'].includes(e.key)) {
-        e.preventDefault();
-        next();
-      }
-      if (['ArrowLeft', 'ArrowUp', 'Backspace', 'PageUp'].includes(e.key)) {
-        e.preventDefault();
-        prev();
-      }
-      if (e.key === 'Home') {
-        e.preventDefault();
-        goTo(0);
-      }
-      if (e.key === 'End') {
-        e.preventDefault();
-        goTo(slideCount - 1);
-      }
-      if (e.key.toLowerCase() === 'f') {
-        e.preventDefault();
-        toggleFullscreen();
-      }
-    });
-
-    init().catch(err => {
-      document.body.textContent = err.stack || err.message;
-    });
+    init().catch(fail);
   </script>
 </body>
 

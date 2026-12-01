@@ -57,7 +57,9 @@
   )
 ]
 
-// Slide 4: Lorem ipsim
+#pagebreak()
+
+// Slide 4: Lorem ipsum
 #slide("Lorem Ipsum")[
   #v(0.5cm)
   #lorem(15)
